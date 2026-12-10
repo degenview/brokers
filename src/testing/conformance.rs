@@ -105,7 +105,7 @@ impl<'a> Fixture<'a> {
     }
 
     fn start_with(exchange: &'a dyn Exchange, journal: Arc<MemoryJournal>) -> Self {
-        let clock = Arc::new(ManualClock::new(1_794_225_600_000));
+        let clock = Arc::new(ManualClock::new(0));
         let notices = Arc::new(Notices::default());
         let waker = Arc::new(CountingWaker::default());
         let config = RuntimeConfig::new(
@@ -651,6 +651,7 @@ fn an_accepted_order_stays_visible_when_its_record_cannot_be_closed(exchange: &d
 }
 
 fn a_failed_lookup_keeps_the_unconfirmed_order(exchange: &dyn Exchange) {
+    use crate::adapter::{Clock, SystemClock};
     use crate::model::pending::{PendingJournal, PendingSubmission};
     let journal = Arc::new(MemoryJournal::new());
     let client_id = crate::model::types::ClientOrderId::new("sent-before-the-restart");
@@ -661,11 +662,14 @@ fn a_failed_lookup_keeps_the_unconfirmed_order(exchange: &dyn Exchange) {
             account: exchange.account(),
             client_id: client_id.clone(),
             draft: exchange.draft(),
-            created_ms: 1_794_225_600_000,
+            // Just sent: an older one that is not listed is believed not to have been placed.
+            created_ms: SystemClock.now_ms(),
         })
         .unwrap();
     let f = Fixture::start_with(exchange, journal);
     f.wait_live();
+    // Long enough for the runtime to have looked it up and found nothing yet.
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(f.snapshot().pending.len(), 1, "shown as unconfirmed");
 
     // The lookup fails (the key stops working): the order may still be live, so it stays listed
