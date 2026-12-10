@@ -102,7 +102,9 @@ mod guard_tests {
     /// what it likes.
     #[test]
     fn connections_are_only_opened_through_the_network_port() {
-        const FORBIDDEN: [&str; 5] = [
+        const FORBIDDEN: [&str; 7] = [
+            "Agent::new_with_config",
+            "Agent::with_parts",
             "TcpStream::connect",
             "Agent::config_builder",
             "Agent::new_with_defaults",
