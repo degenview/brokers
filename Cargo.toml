@@ -1,6 +1,6 @@
 [package]
 name = "degenview-brokers"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.95"
 description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade first."
@@ -30,7 +30,8 @@ serde_json = "1.0.151"
 # Blocking HTTP with rustls and no redirects (see `http`). Matches the application's version.
 # `socks-proxy` lets a `net::Route` go through a SOCKS proxy; it pulls in no further crate.
 # 3.5.1 is the first release that percent-encodes proxy credentials (3.4.x mangles `@`, `:`, `/`).
-ureq = { version = "3.5.1", features = ["socks-proxy"] }
+# `~`: the resolver hook uses `ureq::unversioned`, which a minor release may change.
+ureq = { version = "~3.5.1", features = ["socks-proxy"] }
 # Blocking WebSockets for account streams. Same version and TLS roots as the application.
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 # JWT signing (ES256 and Ed25519). Already in the application's tree through rustls.

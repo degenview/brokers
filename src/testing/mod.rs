@@ -18,6 +18,8 @@ pub struct ManualClock {
 }
 
 impl ManualClock {
+    /// `_start_ms` is ignored: the clock starts at the system's time. Date a test's records from
+    /// the system clock, not from a fixed instant.
     pub fn new(_start_ms: i64) -> Self {
         Self::default()
     }

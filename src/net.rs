@@ -3,7 +3,8 @@
 //! The crate knows *how* to connect through a [`Route`] (a direct connection, or a proxy); it
 //! knows nothing about *which* route to use. That decision (settings, the operating system's proxy
 //! configuration, bypass lists, stored proxy credentials) belongs to the application, which hands
-//! the crate a [`Network`] through [`Env::with_network`](crate::Env::with_network).
+//! the crate a [`Network`] through [`Env::with_network`](crate::Env::with_network). So does the
+//! lookup of host names, for an application that does not use the system's ([`Network::resolve`]).
 //!
 //! A proxy never changes the target: a request still goes to the broker's own host, and TLS is
 //! negotiated end to end with that host, so a proxy sees only the host name and encrypted bytes.
@@ -13,7 +14,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// How many resolved addresses a direct connection tries before giving up.
@@ -156,6 +157,22 @@ pub trait Network: Send + Sync {
     /// text may quote the proxy's own words or the credentials it was given, so the crate does not
     /// trust it for display.
     fn dial(&self, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream>;
+
+    /// The addresses of `host` for an HTTP request: the broker's own host over a direct route, the
+    /// proxy's host over a proxied one. `host` is a bare name or address; `port` goes into the
+    /// answer. `None` (the default) leaves the lookup to the system.
+    ///
+    /// An answer is used as it is: after an error, or an empty list, nothing is sent and the
+    /// system is not asked instead. [`dial`](Self::dial) does its own lookup.
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Option<io::Result<Vec<SocketAddr>>> {
+        let _ = (host, port, timeout);
+        None
+    }
 }
 
 /// Connects straight to the host. The default [`Network`].

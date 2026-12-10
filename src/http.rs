@@ -13,6 +13,8 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use serde_json::Value;
 
@@ -158,7 +160,7 @@ impl RoutedAgent {
         {
             return Ok(agent.clone());
         }
-        let agent = build_agent(&route)?;
+        let agent = build_agent(&route, Arc::clone(&self.network))?;
         #[cfg(test)]
         self.builds
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -168,9 +170,9 @@ impl RoutedAgent {
 }
 
 /// An agent with this crate's request rules (no redirects, statuses are not errors) that goes
-/// through `route`. The proxy is always set explicitly, so a direct route is direct whatever the
-/// process environment says.
-fn build_agent(route: &Route) -> Result<ureq::Agent, ureq::Error> {
+/// through `route` and looks names up as `network` says. The proxy is always set explicitly, so a
+/// direct route is direct whatever the process environment says.
+fn build_agent(route: &Route, network: Arc<dyn Network>) -> Result<ureq::Agent, ureq::Error> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .max_redirects(0)
@@ -179,7 +181,56 @@ fn build_agent(route: &Route) -> Result<ureq::Agent, ureq::Error> {
         .user_agent(concat!("degenview-brokers/", env!("CARGO_PKG_VERSION")))
         .proxy(net::to_ureq(route)?)
         .build();
-    Ok(ureq::Agent::new_with_config(config))
+    Ok(ureq::Agent::with_parts(
+        config,
+        DefaultConnector::default(),
+        NetworkResolver(network),
+    ))
+}
+
+/// How many addresses `ureq`'s list holds.
+const MAX_ADDRESSES: usize = 16;
+
+/// Asks the [`Network`] for the addresses of a host, and the system when it has no answer of its
+/// own.
+struct NetworkResolver(Arc<dyn Network>);
+
+impl std::fmt::Debug for NetworkResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NetworkResolver")
+    }
+}
+
+impl Resolver for NetworkResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("http") => 80,
+            Some("socks4" | "socks4a" | "socks5" | "socks5h") => 1080,
+            _ => 443,
+        });
+        let own = uri.host().and_then(|host| {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            self.0.resolve(bare, port, *timeout.after)
+        });
+        let Some(answer) = own else {
+            return DefaultResolver::default().resolve(uri, config, timeout);
+        };
+        let mut result = self.empty();
+        let family = config.ip_family();
+        for address in family.keep_wanted(answer?.into_iter()).take(MAX_ADDRESSES) {
+            result.push(address);
+        }
+        if result.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(result)
+        }
+    }
 }
 
 pub struct HttpClient {
@@ -747,6 +798,7 @@ mod route_tests {
     use crate::net::{Proxy, ProxyProtocol};
     use crate::testing::mock::{MockServer, Reply};
     use crate::testing::network::{ConnectProxy, ScriptedNetwork};
+    use std::net::Ipv4Addr;
     use std::process::Command;
     use std::sync::atomic::Ordering;
 
@@ -843,6 +895,63 @@ mod route_tests {
         assert_eq!(server.request_count(), 0);
     }
 
+    /// A client for `server`'s port under another host name.
+    fn named_client(server: &MockServer, host: &str, network: Arc<dyn Network>) -> HttpClient {
+        let port = server.url.rsplit_once(':').unwrap().1;
+        HttpClient::new(
+            &format!("http://{host}:{port}"),
+            Arc::new(NoSignature),
+            Scrubber::new(["hunter2-secret"]),
+            Duration::ZERO,
+            network,
+        )
+        .with_sleeper(|_| {})
+    }
+
+    #[test]
+    fn the_networks_own_lookup_decides_where_a_request_goes() {
+        let server = server();
+        let network = Arc::new(
+            ScriptedNetwork::new(Route::Direct).resolving_to([Ipv4Addr::LOCALHOST.into()]),
+        );
+        let client = named_client(&server, "broker.invalid", network.clone());
+        assert_eq!(client.get("/a", &[]).unwrap()["ok"], true);
+        assert_eq!(network.resolved(), ["broker.invalid"]);
+    }
+
+    #[test]
+    fn a_lookup_the_network_fails_is_not_asked_of_the_system_instead() {
+        let server = server();
+        // The system would find `localhost`.
+        let failing = ScriptedNetwork::new(Route::Direct).failing_resolve("no answer");
+        let error = named_client(&server, "localhost", Arc::new(failing))
+            .get("/a", &[])
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Transient);
+        let nothing = ScriptedNetwork::new(Route::Direct).resolving_to([]);
+        assert!(
+            named_client(&server, "localhost", Arc::new(nothing))
+                .get("/a", &[])
+                .is_err()
+        );
+        assert_eq!(server.request_count(), 0);
+    }
+
+    #[test]
+    fn behind_a_proxy_only_the_proxys_name_is_looked_up() {
+        let server = server();
+        let proxy = ConnectProxy::start();
+        let Route::Proxy(at) = proxy.route() else {
+            panic!("a proxy route");
+        };
+        let named = Route::Proxy(Proxy::new(ProxyProtocol::Http, "proxy.invalid", at.port()));
+        let network =
+            Arc::new(ScriptedNetwork::new(named).resolving_to([Ipv4Addr::LOCALHOST.into()]));
+        client(&server, network.clone()).get("/a", &[]).unwrap();
+        assert_eq!(network.resolved(), ["proxy.invalid"]);
+        assert_eq!(proxy.request_lines().len(), 1);
+    }
+
     /// `ureq` reads `*_PROXY` variables for an agent built without a proxy; a direct route must
     /// not. Run in a child process, because a test cannot set variables for itself.
     const ENV_CHILD: &str = "http::route_tests::direct_agent_has_no_proxy_whatever_the_environment";
@@ -871,7 +980,7 @@ mod route_tests {
             defaults.proxy().is_some(),
             "the variable must be visible to ureq"
         );
-        let agent = build_agent(&Route::Direct).unwrap();
+        let agent = build_agent(&Route::Direct, Arc::new(crate::net::Direct)).unwrap();
         assert!(agent.config().proxy().is_none());
     }
 }

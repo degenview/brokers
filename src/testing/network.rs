@@ -2,7 +2,7 @@
 //! minimal in-process HTTP `CONNECT` proxy that records what it was asked to tunnel.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,6 +18,8 @@ pub struct ScriptedNetwork {
     dial_error: Option<String>,
     routes_asked: AtomicUsize,
     dialled: Mutex<Vec<(String, u16)>>,
+    answer: Option<Result<Vec<IpAddr>, String>>,
+    resolved: Mutex<Vec<String>>,
 }
 
 impl ScriptedNetwork {
@@ -28,7 +30,28 @@ impl ScriptedNetwork {
             dial_error: None,
             routes_asked: AtomicUsize::new(0),
             dialled: Mutex::new(Vec::new()),
+            answer: None,
+            resolved: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The same network, but it looks every name up itself and finds `addresses`.
+    #[must_use]
+    pub fn resolving_to(mut self, addresses: impl IntoIterator<Item = IpAddr>) -> Self {
+        self.answer = Some(Ok(addresses.into_iter().collect()));
+        self
+    }
+
+    /// The same network, but its own lookup of every name fails with `message`.
+    #[must_use]
+    pub fn failing_resolve(mut self, message: impl Into<String>) -> Self {
+        self.answer = Some(Err(message.into()));
+        self
+    }
+
+    /// Every host passed to `resolve`, oldest first.
+    pub fn resolved(&self) -> Vec<String> {
+        self.resolved.lock().expect("resolve lock").clone()
     }
 
     /// The same network, but every dial fails with `message` (kind `PermissionDenied`), as a proxy
@@ -73,6 +96,25 @@ impl Network for ScriptedNetwork {
             ));
         }
         Direct.dial(host, port, timeout)
+    }
+
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        _timeout: Duration,
+    ) -> Option<io::Result<Vec<SocketAddr>>> {
+        self.resolved
+            .lock()
+            .expect("resolve lock")
+            .push(host.to_owned());
+        Some(match self.answer.as_ref()? {
+            Ok(addresses) => Ok(addresses
+                .iter()
+                .map(|address| SocketAddr::new(*address, port))
+                .collect()),
+            Err(message) => Err(io::Error::other(message.clone())),
+        })
     }
 }
 
