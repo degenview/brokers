@@ -3,19 +3,21 @@ name = "degenview-brokers"
 version = "0.4.1"
 edition = "2024"
 rust-version = "1.95"
-description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade first."
+description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade and Binance spot."
 license = "GPL-3.0-only"
 repository = "https://github.com/degenview/brokers"
 readme = "README.md"
-keywords = ["trading", "broker", "coinbase", "crypto", "degenview"]
+keywords = ["trading", "broker", "coinbase", "binance", "degenview"]
 categories = ["api-bindings", "finance"]
 # Only what a consumer needs: no CI, no agent notes.
 include = ["/src", "/docs", "/README.md", "/LICENSE", "/Cargo.toml"]
 
 [features]
-default = ["coinbase"]
+default = ["coinbase", "binance"]
 # The Coinbase Advanced Trade adapter (spot).
 coinbase = []
+# The Binance spot adapter (api.binance.com, HMAC keys).
+binance = []
 # A loopback mock exchange and the shared conformance scenarios, for this crate's tests and for
 # the application's. Never enable it in a shipped build.
 testing = []

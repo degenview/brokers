@@ -361,10 +361,15 @@ fn cancel_is_requested_not_done(exchange: &dyn Exchange) {
 
     let view = f.order(&id).expect("the order is still listed");
     assert!(view.order.status.is_working(), "asking is not cancelling");
-    // The note is there until the exchange answers.
+    // The note is there until the exchange answers: it says the cancel is queued, or (a broker whose
+    // cancel completes at once) that the order is already cancelled.
     wait_until("the exchange's answer", || {
-        f.order(&id)
-            .is_some_and(|v| v.order.status == OrderStatus::CancelQueued)
+        f.order(&id).is_some_and(|v| {
+            matches!(
+                v.order.status,
+                OrderStatus::CancelQueued | OrderStatus::Cancelled
+            )
+        })
     });
     exchange.change_order(&id, "CANCELLED", "0", true);
     f.wait_order(&id, "the cancellation", |v| {

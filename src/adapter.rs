@@ -389,6 +389,18 @@ pub trait Connection: Send + Sync {
         since_ms: i64,
     ) -> Result<Option<LiveOrder>>;
 
+    /// [`Connection::find_by_client_id`] for an order that was meant for `product`. A broker whose
+    /// lookups are per market needs to be told which; the default ignores it.
+    fn find_submission(
+        &self,
+        client_id: &ClientOrderId,
+        product: &ProductId,
+        since_ms: i64,
+    ) -> Result<Option<LiveOrder>> {
+        let _ = product;
+        self.find_by_client_id(client_id, since_ms)
+    }
+
     fn fee_summary(&self) -> Result<FeeSummary>;
 
     /// Starts the live account stream. Events arrive on the stream's own thread through `sink`;

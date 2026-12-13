@@ -1,7 +1,7 @@
 # Brokers Crate
 
 Broker adapters and a trading model for [DegenView](https://github.com/degenview/degenview).
-Coinbase Advanced Trade (spot) first. Blocking Rust: no UI, no database, no async runtime.
+Coinbase Advanced Trade and Binance (spot). Blocking Rust: no UI, no database, no async runtime.
 
 ## Responsibilities
 
@@ -50,8 +50,9 @@ for a permission that would allow it.
 | --- | --- | --- |
 | `coinbase` | real | CDP API key: `name` and `private_key` |
 | `coinbase-sandbox` | none (`real_money = false`) | none; canned answers |
+| `binance` | real | HMAC API key: `api_key` and `secret_key` |
 
-Details and what was verified: [docs/coinbase.md](docs/coinbase.md).
+Details and what was verified: [docs/coinbase.md](docs/coinbase.md), [docs/binance.md](docs/binance.md).
 Adding a broker: [docs/adding-a-broker.md](docs/adding-a-broker.md).
 
 ## Example
