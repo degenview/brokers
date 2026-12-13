@@ -890,17 +890,19 @@ mod tests {
 
     #[test]
     fn a_quote_sized_market_keeps_its_spend_and_a_negative_value_is_no_value() {
-        let mut raw = RawOrder::default();
-        raw.symbol = "BTCUSDT".into();
-        raw.order_id = 1;
-        raw.side = "BUY".into();
-        raw.kind = "MARKET".into();
-        raw.status = "FILLED".into();
         // Once filled, Binance can put what was bought in `origQty` as well.
-        raw.orig_qty = "0.00027".into();
-        raw.quote_qty = "25.00000000".into();
-        raw.executed_qty = "0.00027".into();
-        raw.executed_quote = "-1".into();
+        let raw = RawOrder {
+            symbol: "BTCUSDT".into(),
+            order_id: 1,
+            side: "BUY".into(),
+            kind: "MARKET".into(),
+            status: "FILLED".into(),
+            orig_qty: "0.00027".into(),
+            quote_qty: "25.00000000".into(),
+            executed_qty: "0.00027".into(),
+            executed_quote: "-1".into(),
+            ..RawOrder::default()
+        };
         let order = live_order(&raw).unwrap();
         assert_eq!(order.size, Some(OrderSize::Quote(d("25"))));
         assert_eq!(order.filled_value, Decimal::ZERO);
