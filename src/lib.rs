@@ -8,6 +8,7 @@
 //! * [`Broker`] / [`Connection`] are what an exchange implements; [`registry`] lists them.
 //! * `coinbase` (feature `coinbase`) is the first adapter: Coinbase Advanced Trade, spot.
 //! * `binance` (feature `binance`): Binance spot, over its REST and WebSocket APIs.
+//! * `kraken` (feature `kraken`): Kraken spot, over its REST API and WebSocket v2.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -30,6 +31,8 @@ pub mod ws;
 pub mod binance;
 #[cfg(feature = "coinbase")]
 pub mod coinbase;
+#[cfg(feature = "kraken")]
+pub mod kraken;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -62,9 +65,9 @@ mod guard_tests {
             let path = entry.expect("entry").path();
             if path.is_dir() {
                 if !with_adapters
-                    && path
-                        .file_name()
-                        .is_some_and(|name| name == "coinbase" || name == "binance")
+                    && path.file_name().is_some_and(|name| {
+                        name == "coinbase" || name == "binance" || name == "kraken"
+                    })
                 {
                     continue;
                 }

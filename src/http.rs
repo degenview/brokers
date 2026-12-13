@@ -89,6 +89,24 @@ pub fn query_string(pairs: &[(&str, &str)]) -> String {
     format!("?{}", joined.join("&"))
 }
 
+/// What a request carries in its body.
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    None,
+    Json(&'a Value),
+    /// Percent-encoded `a=1&b=2`, to be signed and sent as `application/x-www-form-urlencoded`.
+    Form(&'a str),
+}
+
+/// `a=1&b=2`, percent-encoded, without a leading `?`.
+fn form_string(fields: &[(&str, &str)]) -> String {
+    fields
+        .iter()
+        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Spaces calls at least `gap` apart.
 pub struct RateLimiter {
     gap: Duration,
@@ -282,24 +300,37 @@ impl HttpClient {
 
     /// A signed GET returning the JSON body. Retried on transient failure.
     pub fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        self.read("GET", path, query, None)
+        self.read("GET", path, query, Payload::None)
     }
 
     /// A signed POST that **changes nothing** (a preview). Treated and retried like a read.
     pub fn post_read(&self, path: &str, body: &Value) -> Result<Value> {
-        self.read("POST", path, &[], Some(body))
+        self.read("POST", path, &[], Payload::Json(body))
     }
 
     /// Like [`HttpClient::post_read`], for a broker that takes its parameters in the query string.
     pub fn post_read_query(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        self.read("POST", path, query, None)
+        self.read("POST", path, query, Payload::None)
+    }
+
+    /// A signed POST with its parameters form-encoded in the body that **changes nothing** (a
+    /// read, or a preview). Retried like a read, and signed again for every attempt, so a nonce is
+    /// never sent twice.
+    pub fn post_form_read(&self, path: &str, fields: &[(&str, &str)]) -> Result<Value> {
+        self.read("POST", path, &[], Payload::Form(&form_string(fields)))
+    }
+
+    /// A signed POST with its parameters form-encoded in the body that **changes state**. Never
+    /// retried; every failure to complete it is reported as [`HttpClient::post`] reports it.
+    pub fn post_form(&self, path: &str, fields: &[(&str, &str)]) -> Result<Value> {
+        self.once("POST", path, &[], Payload::Form(&form_string(fields)), true)
     }
 
     /// A signed request that **changes state** (`POST`, `PUT` or `DELETE`) with its parameters in
     /// the query string and no body. Never retried; every failure to complete it is reported as
     /// [`HttpClient::post`] reports it.
     pub fn write_query(&self, method: &str, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        self.once(method, path, query, None, true)
+        self.once(method, path, query, Payload::None, true)
     }
 
     fn read(
@@ -307,11 +338,11 @@ impl HttpClient {
         method: &str,
         path: &str,
         query: &[(&str, &str)],
-        body: Option<&Value>,
+        payload: Payload<'_>,
     ) -> Result<Value> {
         let mut last = None;
         for attempt in 0..READ_ATTEMPTS {
-            match self.once(method, path, query, body, false) {
+            match self.once(method, path, query, payload, false) {
                 Ok(value) => return Ok(value),
                 Err(error) if error.is_transient() && attempt + 1 < READ_ATTEMPTS => {
                     let wait = retry_wait(&error, attempt, jitter_seed());
@@ -331,7 +362,7 @@ impl HttpClient {
     /// [`ErrorKind::Invalid`] from a write means that no request left the machine. A 409 on a
     /// write is **not** a refusal: it is how a broker may say "that id already exists".
     pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        self.once("POST", path, &[], Some(body), true)
+        self.once("POST", path, &[], Payload::Json(body), true)
     }
 
     fn once(
@@ -339,7 +370,7 @@ impl HttpClient {
         method: &str,
         path: &str,
         query: &[(&str, &str)],
-        body: Option<&Value>,
+        payload: Payload<'_>,
         write: bool,
     ) -> Result<Value> {
         // Sign after the wait: a token's two minutes should not be spent queueing.
@@ -351,7 +382,15 @@ impl HttpClient {
             path,
             query: own_query.trim_start_matches('?'),
         };
-        let headers = self.signer.headers(&parts)?;
+        // A form body is signed as a whole: the signer may add to it (a nonce), and what it returns
+        // is exactly what is sent.
+        let (headers, form_body) = match payload {
+            Payload::Form(form) => {
+                let signed = self.signer.sign_form(&parts, form)?;
+                (signed.headers, Some(signed.body))
+            }
+            _ => (self.signer.headers(&parts)?, None),
+        };
         let suffix = self.signer.query_suffix(&parts)?;
         let full_query = match (own_query.is_empty(), suffix.is_empty()) {
             (_, true) => own_query,
@@ -387,11 +426,14 @@ impl HttpClient {
                 for (name, value) in &headers {
                     request = request.header(name, value);
                 }
-                match body {
-                    Some(body) => request
+                match (payload, form_body) {
+                    (_, Some(form)) => request
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .send(form.as_bytes()),
+                    (Payload::Json(body), None) => request
                         .header("Content-Type", "application/json")
                         .send(body.to_string().as_bytes()),
-                    None => request.send_empty(),
+                    _ => request.send_empty(),
                 }
             }
         };
@@ -787,6 +829,72 @@ mod tests {
             .post("/orders", &serde_json::json!({}))
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Rejected, "a 4xx is a clear refusal");
+    }
+
+    /// Signs a form by putting a counter first and a checksum of what it signed in a header, so a
+    /// test can tell whether the bytes sent are the bytes signed.
+    struct FormSigner(AtomicUsize);
+    impl RequestSigner for FormSigner {
+        fn headers(&self, _: &RequestParts<'_>) -> Result<Vec<(String, String)>> {
+            Ok(Vec::new())
+        }
+        fn sign_form(&self, _: &RequestParts<'_>, form: &str) -> Result<crate::auth::SignedForm> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = format!("n={n}&{form}");
+            Ok(crate::auth::SignedForm {
+                headers: vec![("X-Signed".to_owned(), body.len().to_string())],
+                body,
+            })
+        }
+    }
+
+    fn form_client(server: &MockServer) -> HttpClient {
+        HttpClient::new(
+            &server.url,
+            Arc::new(FormSigner(AtomicUsize::new(0))),
+            Scrubber::new(["hunter2-secret"]),
+            Duration::ZERO,
+            Arc::new(Direct),
+        )
+        .with_sleeper(|_| {})
+    }
+
+    #[test]
+    fn a_form_is_sent_as_exactly_the_text_the_signer_returned() {
+        let server = MockServer::start(|_| Reply::json(200, r#"{"ok":true}"#));
+        form_client(&server)
+            .post_form("/x", &[("a", "1 2"), ("b", "x&y=z")])
+            .unwrap();
+        let sent = server.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].method, "POST");
+        assert_eq!(sent[0].body, "n=1&a=1%202&b=x%26y%3Dz");
+        assert_eq!(
+            sent[0].header("content-type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(
+            sent[0].header("x-signed"),
+            Some(sent[0].body.len().to_string().as_str())
+        );
+        assert!(sent[0].query().is_empty(), "nothing rides on the address");
+    }
+
+    #[test]
+    fn a_form_write_is_sent_once_and_a_form_read_is_signed_again_for_each_attempt() {
+        let server = MockServer::start(|_| Reply::json(502, "{}"));
+        let error = form_client(&server)
+            .post_form("/x", &[("a", "1")])
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::OutcomeUnknown);
+        assert_eq!(server.request_count(), 1, "a write is never repeated");
+
+        let server = MockServer::start(|_| Reply::json(502, "{}"));
+        let _ = form_client(&server).post_form_read("/x", &[("a", "1")]);
+        let sent = server.requests();
+        assert!(sent.len() > 1, "a read is retried");
+        let bodies: std::collections::HashSet<_> = sent.iter().map(|r| r.body.clone()).collect();
+        assert_eq!(bodies.len(), sent.len(), "never the same signed body twice");
     }
 
     #[test]
