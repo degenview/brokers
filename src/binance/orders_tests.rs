@@ -8,9 +8,10 @@ use crate::adapter::{Broker, Connection, Env};
 use crate::error::ErrorKind;
 use crate::model::orders::{CancelOutcome, FillFilter, HistoryFilter, OrderChange};
 use crate::model::types::{
-    ClientOrderId, LiveOrder, OrderDraft, OrderId, OrderKind, OrderSize, OrderStatus, ProductId,
-    Side, StopDirection, TimeInForce,
+    ClientOrderId, OrderDraft, OrderId, OrderKind, OrderSize, OrderStatus, ProductId, Side,
+    StopDirection, TimeInForce,
 };
+use crate::testing::mock::{MockServer, Reply};
 
 fn connect(fake: &FakeBinance) -> Box<dyn Connection> {
     Binance
@@ -479,17 +480,12 @@ fn an_order_is_found_by_the_id_we_chose_in_its_market() {
             .unwrap()
             .is_none()
     );
-    // Without a market, the markets this session has used are asked.
-    let any: Option<LiveOrder> = connection
+    // Without a market there is no honest answer: searching the markets this session happens to
+    // know would call a live order in any other "not found".
+    let error = connection
         .find_by_client_id(&ClientOrderId::new("find-me"), 0)
-        .unwrap();
-    assert_eq!(any.unwrap().id, id);
-    assert!(
-        connection
-            .find_by_client_id(&ClientOrderId::new("nope"), 0)
-            .unwrap()
-            .is_none()
-    );
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
 }
 
 #[test]
@@ -502,4 +498,159 @@ fn a_lookup_that_fails_is_an_error_not_an_absence() {
         .find_submission(&ClientOrderId::new("x"), &ProductId::new("BTCUSDT"), 0)
         .unwrap_err();
     assert_ne!(error.kind, ErrorKind::NotFound);
+}
+
+#[test]
+fn a_cancel_that_may_have_gone_through_is_unknown_not_rejected() {
+    let fake = FakeBinance::start();
+    let connection = connect(&fake);
+    let id = place(connection.as_ref(), "c");
+    // Binance's -1007 ("execution status unknown") comes as a plain 400.
+    fake.with_state(|s| s.status_for_next_write = Some(400));
+    let results = connection.cancel(&[id]).unwrap();
+    assert!(
+        matches!(results[0].outcome, CancelOutcome::Unknown(_)),
+        "{:?}",
+        results[0].outcome
+    );
+}
+
+#[test]
+fn a_404_is_not_proof_that_an_order_does_not_exist() {
+    // Only Binance's own -2013 says so. A bare 404 is a wrong path or a proxy.
+    let server = MockServer::start(|request| match request.path() {
+        "/api/v3/time" => Reply::json(200, r#"{"serverTime":1700000000000}"#),
+        "/sapi/v1/account/apiRestrictions" => Reply::json(
+            200,
+            r#"{"enableReading":true,"enableSpotAndMarginTrading":true}"#,
+        ),
+        "/api/v3/account" => Reply::json(200, r#"{"canTrade":true,"uid":1,"balances":[]}"#),
+        _ => Reply::json(404, "{}"),
+    });
+    let connection = Binance
+        .connect(
+            &credentials(),
+            &Env::default().with_loopback_base_url(server.url.clone()),
+        )
+        .unwrap();
+    let error = connection
+        .find_submission(&ClientOrderId::new("x"), &ProductId::new("BTCUSDT"), 0)
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+}
+
+fn trade_queries(fake: &FakeBinance, path: &str) -> Vec<String> {
+    fake.server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path() == path)
+        .map(|r| r.query().to_owned())
+        .collect()
+}
+
+fn param(query: &str, key: &str) -> Option<i64> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{key}=")))
+        .and_then(|v| v.parse().ok())
+}
+
+#[test]
+fn a_range_of_more_than_a_day_is_asked_a_day_at_a_time() {
+    const DAY: i64 = 86_400_000;
+    let fake = FakeBinance::start();
+    let connection = connect(&fake);
+    place(connection.as_ref(), "a");
+    let end = 10 * DAY;
+    let filter = HistoryFilter {
+        start_ms: Some(end - 3 * DAY),
+        end_ms: Some(end),
+        product: Some(ProductId::new("BTCUSDT")),
+        limit: 50,
+        ..HistoryFilter::default()
+    };
+    connection.order_history(&filter, None).unwrap();
+    let queries = trade_queries(&fake, "/api/v3/allOrders");
+    assert!(queries.len() >= 3, "{queries:?}");
+    for query in &queries {
+        let (start, stop) = (
+            param(query, "startTime").unwrap(),
+            param(query, "endTime").unwrap(),
+        );
+        assert!(stop - start < DAY, "{query}");
+        assert!(start >= end - 3 * DAY && stop <= end, "{query}");
+    }
+    assert_eq!(param(&queries[0], "endTime"), Some(end), "newest first");
+
+    // The same for fills, and never more than the cap, however long the range.
+    let filter = FillFilter {
+        start_ms: Some(0),
+        end_ms: Some(end),
+        product: Some(ProductId::new("BTCUSDT")),
+        ..FillFilter::default()
+    };
+    connection.fills(&filter, None).unwrap();
+    let queries = trade_queries(&fake, "/api/v3/myTrades");
+    assert_eq!(queries.len(), 7);
+    for query in &queries {
+        assert!(param(query, "endTime").unwrap() - param(query, "startTime").unwrap() < DAY);
+    }
+}
+
+#[test]
+fn fills_of_one_order_never_send_a_time_range_and_are_cut_to_it_here() {
+    let fake = FakeBinance::start();
+    let connection = connect(&fake);
+    let id = place(connection.as_ref(), "a");
+    fake.set_order(id.as_str(), "OPEN", "0.0004");
+    fake.set_order(id.as_str(), "FILLED", "0.001");
+    let all = connection
+        .fills(
+            &FillFilter {
+                order: Some(id.clone()),
+                ..FillFilter::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(all.items.len(), 2);
+    let latest = all.items[0].time_ms;
+    let some = connection
+        .fills(
+            &FillFilter {
+                order: Some(id),
+                start_ms: Some(latest),
+                end_ms: Some(latest + 1_000),
+                ..FillFilter::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(some.items.len(), 1);
+    for query in trade_queries(&fake, "/api/v3/myTrades") {
+        assert!(
+            !query.contains("startTime") && !query.contains("endTime"),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn an_account_without_a_number_is_refused_rather_than_given_a_shared_one() {
+    let server = MockServer::start(|request| match request.path() {
+        "/api/v3/time" => Reply::json(200, r#"{"serverTime":1700000000000}"#),
+        "/sapi/v1/account/apiRestrictions" => Reply::json(
+            200,
+            r#"{"enableReading":true,"enableSpotAndMarginTrading":true}"#,
+        ),
+        _ => Reply::json(200, r#"{"canTrade":true,"balances":[]}"#),
+    });
+    let error = Binance
+        .connect(
+            &credentials(),
+            &Env::default().with_loopback_base_url(server.url.clone()),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
 }

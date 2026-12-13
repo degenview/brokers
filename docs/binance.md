@@ -40,7 +40,7 @@ built from the documentation. Every shape listed under "Inferred" is untested ag
 | Place | `POST /api/v3/order` | Sent once, with `newClientOrderId` and `newOrderRespType=ACK`. |
 | Cancel | `DELETE /api/v3/order` | One request per order. `-2011` is answered by looking the order up. |
 | Read | `GET /api/v3/order`, `/openOrders`, `/allOrders`, `/myTrades` | See "Order ids". |
-| Find by client id | `GET /api/v3/order?origClientOrderId=` | One market at a time. |
+| Find by client id | `GET /api/v3/order?origClientOrderId=` | Only through `find_submission`, with the market. `find_by_client_id` without a market is refused: Binance cannot search across markets, and "not found" in the markets this session knows would be wrong. |
 | Account stream | WebSocket API `userDataStream.subscribe.signature` | `executionReport` events only. |
 
 Order types: market (base amount, or an amount of quote to spend), limit GTC / IOC / FOK, post-only
@@ -51,9 +51,8 @@ and direction). Good-til-date is refused before anything is sent.
 
 Binance order numbers are unique **per market**, and most order endpoints need the market. The
 adapter's order id is therefore `SYMBOL:number` (`BTCUSDT:123`). Calls that list orders without a
-market (`/openOrders`) work across every market. Calls that need one (`/allOrders`, `/myTrades`,
-`find_by_client_id`) ask the **active markets**: the ones this session has placed an order in or
-seen an order in. Order history and fills of a market never touched in this session do not appear
+market (`/openOrders`) work across every market. Calls that need one (`/allOrders`, `/myTrades`) ask the **active markets**: the ten this session most
+recently placed an order in or saw an order in. Order history and fills of a market never touched in this session do not appear
 until an order in that market is seen.
 
 ## Outcomes that matter
@@ -73,6 +72,9 @@ until an order in that market is seen.
 * **No price edit.** `order/cancelReplace` is not atomic with respect to fills, and an edit that
   cancels and does not replace would leave a user with no order. `preview_edit` and `amend` say to
   cancel and place again.
+* **Time ranges are limited to a day per request** by Binance. A longer range is asked a day at a
+  time, newest first, for at most the last seven days of it; fills of one order are filtered by time
+  here, because `myTrades` does not take an order and a range together.
 * **No paging of history.** Binance returns the latest orders of a market; the cursor is unused and
   older orders are not reachable.
 * **Fees paid in BNB are shown as 0**, not converted. Fees paid in the quote asset are exact; fees
@@ -81,6 +83,11 @@ until an order in that market is seen.
   at its limit price, and a limit that crosses the book pays the taker rate.
 * No Binance.US, no testnet in the descriptor, no futures, margin or withdrawals. The crate never
   calls an endpoint that moves funds.
+
+* Market orders are checked against `LOT_SIZE` and `NOTIONAL` only. Binance applies `MARKET_LOT_SIZE`
+  (often a smaller maximum) and the `applyMinToMarket` / `applyMaxToMarket` flags to them, so an order
+  this crate accepts can still be refused by Binance, with its own message.
+* A cancel or order that fails with `-1006` / `-1007` is `Unknown`, never a refusal.
 
 ## Inferred, not verified
 

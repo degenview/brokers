@@ -269,13 +269,21 @@ pub fn live_order(raw: &RawOrder) -> Option<LiveOrder> {
     let side = side_from(&raw.side)?;
     let (kind, post_only) = order_type(&raw.kind);
     let positive = |text: &str| parse_decimal(text).filter(|v| *v > Decimal::ZERO);
-    let size = match (positive(&raw.orig_qty), positive(&raw.quote_qty)) {
-        (Some(base), _) => Some(OrderSize::Base(base)),
-        (None, Some(quote)) => Some(OrderSize::Quote(quote)),
-        (None, None) => None,
+    // A market order placed by amount to spend carries that amount; its `origQty` can hold what was
+    // bought, which is not what was asked for.
+    let size = match (kind, positive(&raw.orig_qty), positive(&raw.quote_qty)) {
+        (OrderType::Market, _, Some(quote)) => Some(OrderSize::Quote(quote)),
+        (_, Some(base), _) => Some(OrderSize::Base(base)),
+        (_, None, Some(quote)) => Some(OrderSize::Quote(quote)),
+        (_, None, None) => None,
     };
-    let filled_size = parse_decimal(&raw.executed_qty).unwrap_or(Decimal::ZERO);
-    let filled_value = parse_decimal(&raw.executed_quote).unwrap_or(Decimal::ZERO);
+    // Older orders can report a negative executed quote amount; that is no value at all.
+    let filled_size = parse_decimal(&raw.executed_qty)
+        .filter(|v| *v >= Decimal::ZERO)
+        .unwrap_or(Decimal::ZERO);
+    let filled_value = parse_decimal(&raw.executed_quote)
+        .filter(|v| *v >= Decimal::ZERO)
+        .unwrap_or(Decimal::ZERO);
     Some(LiveOrder {
         id: OrderId::new(compound_id(&raw.symbol, raw.order_id)),
         client_id: (!raw.client_id.is_empty()).then(|| ClientOrderId::new(&raw.client_id)),
@@ -472,7 +480,9 @@ pub fn translate(error: BrokerError) -> BrokerError {
             "Binance refused this key. It may be wrong or revoked, restricted to another IP address, or lack a permission this needs."
         }
         "-2014" | "-2008" => "The API key is not one Binance recognises.",
-        _ => "The secret key does not match the API key.",
+        _ => {
+            "Binance did not accept the signature of this request. Check that the secret key belongs to this API key."
+        }
     };
     BrokerError {
         kind: ErrorKind::Auth,
@@ -876,5 +886,23 @@ mod tests {
         let other = translate(BrokerError::new(ErrorKind::Rejected, "x").with_code("-1013"));
         assert_eq!(other.kind, ErrorKind::Rejected);
         assert_eq!(other.to_string(), "x");
+    }
+
+    #[test]
+    fn a_quote_sized_market_keeps_its_spend_and_a_negative_value_is_no_value() {
+        let mut raw = RawOrder::default();
+        raw.symbol = "BTCUSDT".into();
+        raw.order_id = 1;
+        raw.side = "BUY".into();
+        raw.kind = "MARKET".into();
+        raw.status = "FILLED".into();
+        // Once filled, Binance can put what was bought in `origQty` as well.
+        raw.orig_qty = "0.00027".into();
+        raw.quote_qty = "25.00000000".into();
+        raw.executed_qty = "0.00027".into();
+        raw.executed_quote = "-1".into();
+        let order = live_order(&raw).unwrap();
+        assert_eq!(order.size, Some(OrderSize::Quote(d("25"))));
+        assert_eq!(order.filled_value, Decimal::ZERO);
     }
 }

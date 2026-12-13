@@ -464,7 +464,10 @@ impl HttpClient {
         error: &ureq::Error,
         write: bool,
     ) -> BrokerError {
-        let detail = self.scrubber.scrub(&format!("{method} {path}: {error}"));
+        // The transport's own text can quote the whole URL, and a signed one ends in the signature.
+        let detail = self
+            .scrubber
+            .scrub(&without_signature(&format!("{method} {path}: {error}")));
         if write {
             BrokerError::new(
                 ErrorKind::OutcomeUnknown,
@@ -564,19 +567,33 @@ fn error_fields(body: &str) -> (Option<String>, Option<String>) {
             .map(str::to_owned)
     };
     // A code may be text (`UNAUTHENTICATED`) or a number (`-2010`).
-    let code = text("code")
-        .or_else(|| {
-            map.get("code")
-                .and_then(Value::as_i64)
-                .map(|n| n.to_string())
-        })
-        .or_else(|| text("error"));
+    let code = text("code").or_else(|| text("error")).or_else(|| {
+        map.get("code")
+            .and_then(Value::as_i64)
+            .map(|n| n.to_string())
+    });
     (
         text("message")
             .or_else(|| text("msg"))
             .or_else(|| text("error_description")),
         code,
     )
+}
+
+/// `text` with the value of every `signature=` parameter taken out.
+fn without_signature(text: &str) -> String {
+    const KEY: &str = "signature=";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        out.push_str(&rest[..at + KEY.len()]);
+        out.push('…');
+        rest = &rest[at + KEY.len()..];
+        let skip = rest.chars().take_while(char::is_ascii_hexdigit).count();
+        rest = &rest[skip..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn retry_wait(error: &BrokerError, attempt: usize, random: u32) -> Duration {
@@ -1030,5 +1047,20 @@ mod route_tests {
         );
         let agent = build_agent(&Route::Direct, Arc::new(crate::net::Direct)).unwrap();
         assert!(agent.config().proxy().is_none());
+    }
+
+    #[test]
+    fn a_text_code_wins_over_a_number_and_a_signature_is_never_quoted() {
+        let (message, code) =
+            error_fields(r#"{"error":"UNAUTHENTICATED","code":16,"message":"no"}"#);
+        assert_eq!(code.as_deref(), Some("UNAUTHENTICATED"));
+        assert_eq!(message.as_deref(), Some("no"));
+        let (message, code) = error_fields(r#"{"code":-2010,"msg":"refused"}"#);
+        assert_eq!(code.as_deref(), Some("-2010"));
+        assert_eq!(message.as_deref(), Some("refused"));
+        assert_eq!(
+            without_signature("GET /x?a=1&signature=0123abcdEF9 bad uri, signature=ff"),
+            "GET /x?a=1&signature=… bad uri, signature=…"
+        );
     }
 }

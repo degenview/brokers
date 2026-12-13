@@ -25,6 +25,33 @@ const MAX_PAGE: u32 = 1000;
 const DEFAULT_PAGE: u32 = 100;
 
 /// Binance's codes for "something went wrong inside and the outcome is unknown".
+/// Binance refuses a time range of more than 24 hours on `allOrders` and `myTrades`.
+const DAY_MS: i64 = 86_400_000;
+/// How many days back a longer range is walked: each is a request of its own.
+const MAX_WINDOWS: usize = 7;
+
+/// The time range split into windows Binance accepts, newest first, at most [`MAX_WINDOWS`]. A
+/// range with one end, or none, is sent as it is. Binance bounds it itself.
+pub(super) fn windows(start: Option<i64>, end: Option<i64>) -> Vec<(Option<i64>, Option<i64>)> {
+    let (Some(start), Some(end)) = (start, end) else {
+        return vec![(start, end)];
+    };
+    let mut out = Vec::new();
+    let mut high = end;
+    while high >= start && out.len() < MAX_WINDOWS {
+        let low = (high - DAY_MS + 1).max(start);
+        out.push((Some(low), Some(high)));
+        if low <= start {
+            break;
+        }
+        high = low - 1;
+    }
+    if out.is_empty() {
+        out.push((Some(start), Some(end)));
+    }
+    out
+}
+
 const UNKNOWN_OUTCOME_CODES: [&str; 2] = ["-1006", "-1007"];
 
 fn as_query<'a>(params: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
@@ -255,6 +282,10 @@ impl BinanceConnection {
             (ErrorKind::Rejected, Some("-2013")) | (ErrorKind::NotFound, _) => {
                 Ok(CancelOutcome::NotFound)
             }
+            // "Execution status unknown": the cancel may have gone through.
+            (ErrorKind::Rejected, Some(code)) if UNKNOWN_OUTCOME_CODES.contains(&code) => {
+                Ok(CancelOutcome::Unknown(error.to_string()))
+            }
             (ErrorKind::Rejected | ErrorKind::Invalid, _) => {
                 Ok(CancelOutcome::Rejected(error.to_string()))
             }
@@ -307,11 +338,10 @@ impl BinanceConnection {
                     )
                 })
             }
-            // -2013: "Order does not exist."
+            // -2013, "Order does not exist", is Binance's own answer. A bare 404 is a wrong path or
+            // something in between, and says nothing about the order.
             Err(error)
-                if error.kind == ErrorKind::NotFound
-                    || (error.kind == ErrorKind::Rejected
-                        && error.code.as_deref() == Some("-2013")) =>
+                if error.kind == ErrorKind::Rejected && error.code.as_deref() == Some("-2013") =>
             {
                 Ok(None)
             }
@@ -364,21 +394,28 @@ impl BinanceConnection {
         }
         let limit = page_size(filter.limit);
         let limit_text = limit.to_string();
-        let start = filter.start_ms.map(|ms| ms.to_string());
-        let end = filter.end_ms.map(|ms| ms.to_string());
         let mut items: Vec<LiveOrder> = Vec::new();
         for symbol in self.markets_for(filter.product.as_ref()) {
-            let mut query: Vec<(&str, &str)> =
-                vec![("symbol", symbol.as_str()), ("limit", limit_text.as_str())];
-            if let Some(start) = &start {
-                query.push(("startTime", start));
+            let mut found = 0;
+            for (from, to) in windows(filter.start_ms, filter.end_ms) {
+                let start = from.map(|ms| ms.to_string());
+                let end = to.map(|ms| ms.to_string());
+                let mut query: Vec<(&str, &str)> =
+                    vec![("symbol", symbol.as_str()), ("limit", limit_text.as_str())];
+                if let Some(start) = &start {
+                    query.push(("startTime", start));
+                }
+                if let Some(end) = &end {
+                    query.push(("endTime", end));
+                }
+                let list: Vec<OrderDto> =
+                    decode(self.get("/api/v3/allOrders", &query)?, "the order list")?;
+                found += list.len();
+                items.extend(list.iter().filter_map(order_from));
+                if found >= limit as usize {
+                    break;
+                }
             }
-            if let Some(end) = &end {
-                query.push(("endTime", end));
-            }
-            let list: Vec<OrderDto> =
-                decode(self.get("/api/v3/allOrders", &query)?, "the order list")?;
-            items.extend(list.iter().filter_map(order_from));
         }
         if !filter.statuses.is_empty() {
             items.retain(|order| filter.statuses.contains(&order.status));
@@ -408,8 +445,6 @@ impl BinanceConnection {
         }
         let limit = page_size(filter.limit);
         let limit_text = limit.to_string();
-        let start = filter.start_ms.map(|ms| ms.to_string());
-        let end = filter.end_ms.map(|ms| ms.to_string());
         // One order names its own market and number.
         let of_order = filter.order.as_ref().and_then(|id| split_id(id.as_str()));
         let order_number = of_order.map(|(_, number)| number.to_string());
@@ -417,29 +452,51 @@ impl BinanceConnection {
             Some((symbol, _)) => vec![symbol.to_owned()],
             None => self.markets_for(filter.product.as_ref()),
         };
+        // `myTrades` takes an order number or a time range, not both: with an order, the range is
+        // applied here.
+        let ranges = if order_number.is_some() {
+            vec![(None, None)]
+        } else {
+            windows(filter.start_ms, filter.end_ms)
+        };
         let mut items: Vec<LiveFill> = Vec::new();
         for symbol in symbols {
-            let mut query: Vec<(&str, &str)> =
-                vec![("symbol", symbol.as_str()), ("limit", limit_text.as_str())];
-            if let Some(number) = &order_number {
-                query.push(("orderId", number));
-            }
-            if let Some(start) = &start {
-                query.push(("startTime", start));
-            }
-            if let Some(end) = &end {
-                query.push(("endTime", end));
-            }
-            let list: Vec<TradeDto> =
-                decode(self.get("/api/v3/myTrades", &query)?, "the trade list")?;
             let listing = self.listing(&symbol);
             let (base, quote) = listing.as_ref().map_or((None, None), |l| {
                 (Some(l.base.as_str()), Some(l.quote.as_str()))
             });
-            items.extend(
-                list.iter()
-                    .filter_map(|trade| fill_from(trade, base, quote)),
-            );
+            let mut found = 0;
+            for (from, to) in &ranges {
+                let start = from.map(|ms| ms.to_string());
+                let end = to.map(|ms| ms.to_string());
+                let mut query: Vec<(&str, &str)> =
+                    vec![("symbol", symbol.as_str()), ("limit", limit_text.as_str())];
+                if let Some(number) = &order_number {
+                    query.push(("orderId", number));
+                }
+                if let Some(start) = &start {
+                    query.push(("startTime", start));
+                }
+                if let Some(end) = &end {
+                    query.push(("endTime", end));
+                }
+                let list: Vec<TradeDto> =
+                    decode(self.get("/api/v3/myTrades", &query)?, "the trade list")?;
+                found += list.len();
+                items.extend(
+                    list.iter()
+                        .filter_map(|trade| fill_from(trade, base, quote)),
+                );
+                if found >= limit as usize {
+                    break;
+                }
+            }
+        }
+        if order_number.is_some() {
+            items.retain(|fill| {
+                filter.start_ms.is_none_or(|from| fill.time_ms >= from)
+                    && filter.end_ms.is_none_or(|to| fill.time_ms <= to)
+            });
         }
         items.sort_by(|a, b| b.time_ms.cmp(&a.time_ms).then_with(|| b.id.cmp(&a.id)));
         items.truncate(limit as usize);

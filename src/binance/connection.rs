@@ -31,7 +31,7 @@ use crate::scrub::Scrubber;
 use crate::secret::Credentials;
 
 /// How many markets are remembered as ones the account has traded in this session.
-const ACTIVE_MARKETS: usize = 20;
+const ACTIVE_MARKETS: usize = 10;
 
 /// The account's commission rates, as fractions.
 #[derive(Clone, Copy, Debug)]
@@ -136,11 +136,15 @@ impl BinanceConnection {
                 .map_err(translate)?,
             "the account",
         )?;
-        let id = if account.uid > 0 {
-            account.uid.to_string()
-        } else {
-            "spot".to_owned()
-        };
+        // The account id scopes the record of unconfirmed orders: a stand-in shared by two
+        // accounts would let one show the other's.
+        if account.uid <= 0 {
+            return Err(BrokerError::new(
+                ErrorKind::Invalid,
+                "Binance did not say which account this key belongs to.",
+            ));
+        }
+        let id = account.uid.to_string();
         let session = Session {
             permissions: Permissions {
                 can_view: true,
@@ -366,17 +370,16 @@ impl Connection for BinanceConnection {
 
     fn find_by_client_id(
         &self,
-        client_id: &ClientOrderId,
+        _client_id: &ClientOrderId,
         _since_ms: i64,
     ) -> Result<Option<LiveOrder>> {
-        // Binance finds an order by client id only within a market, so every market this account
-        // has used here is asked.
-        for symbol in self.active_markets().into_iter().rev() {
-            if let Some(order) = self.do_find(&symbol, client_id)? {
-                return Ok(Some(order));
-            }
-        }
-        Ok(None)
+        // Binance finds an order by client id only within a market. Searching the markets this
+        // session happens to know would answer "no such order" for a live order in any other, and
+        // after a restart in all of them; that answer lets a retry place the order twice.
+        Err(BrokerError::new(
+            ErrorKind::Unsupported,
+            "Binance looks an order up by its client id within a market. Ask with the market.",
+        ))
     }
 
     fn find_submission(
