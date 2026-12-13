@@ -11,6 +11,8 @@ pub fn all() -> Vec<&'static dyn Broker> {
         &crate::coinbase::Coinbase,
         #[cfg(feature = "coinbase")]
         &crate::coinbase::CoinbaseSandbox,
+        #[cfg(feature = "binance")]
+        &crate::binance::Binance,
     ]
 }
 

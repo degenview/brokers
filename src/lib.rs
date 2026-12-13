@@ -7,6 +7,7 @@
 //! * [`model`] is pure: decimal types, order drafts, validation, capabilities.
 //! * [`Broker`] / [`Connection`] are what an exchange implements; [`registry`] lists them.
 //! * `coinbase` (feature `coinbase`) is the first adapter: Coinbase Advanced Trade, spot.
+//! * `binance` (feature `binance`): Binance spot, over its REST and WebSocket APIs.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -25,6 +26,8 @@ pub mod secret;
 pub mod submit;
 pub mod ws;
 
+#[cfg(feature = "binance")]
+pub mod binance;
 #[cfg(feature = "coinbase")]
 pub mod coinbase;
 
@@ -58,7 +61,11 @@ mod guard_tests {
         for entry in fs::read_dir(dir).expect("read the source tree") {
             let path = entry.expect("entry").path();
             if path.is_dir() {
-                if !with_adapters && path.file_name().is_some_and(|name| name == "coinbase") {
+                if !with_adapters
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name == "coinbase" || name == "binance")
+                {
                     continue;
                 }
                 sources(&path, with_adapters, out);

@@ -290,6 +290,18 @@ impl HttpClient {
         self.read("POST", path, &[], Some(body))
     }
 
+    /// Like [`HttpClient::post_read`], for a broker that takes its parameters in the query string.
+    pub fn post_read_query(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        self.read("POST", path, query, None)
+    }
+
+    /// A signed request that **changes state** (`POST`, `PUT` or `DELETE`) with its parameters in
+    /// the query string and no body. Never retried; every failure to complete it is reported as
+    /// [`HttpClient::post`] reports it.
+    pub fn write_query(&self, method: &str, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        self.once(method, path, query, None, true)
+    }
+
     fn read(
         &self,
         method: &str,
@@ -332,31 +344,56 @@ impl HttpClient {
     ) -> Result<Value> {
         // Sign after the wait: a token's two minutes should not be spent queueing.
         self.limiter.wait();
-        let headers = self.signer.headers(&RequestParts {
+        let own_query = query_string(query);
+        let parts = RequestParts {
             method,
             host: &self.authority,
             path,
-        })?;
-        let url = format!("{}{}{}", self.base, path, query_string(query));
+            query: own_query.trim_start_matches('?'),
+        };
+        let headers = self.signer.headers(&parts)?;
+        let suffix = self.signer.query_suffix(&parts)?;
+        let full_query = match (own_query.is_empty(), suffix.is_empty()) {
+            (_, true) => own_query,
+            (true, false) => format!("?{suffix}"),
+            (false, false) => format!("{own_query}&{suffix}"),
+        };
+        let url = format!("{}{}{}", self.base, path, full_query);
         let agent = match self.agent.agent() {
             Ok(agent) => agent,
             Err(_) => return Err(self.proxy_error(method, path)),
         };
 
-        let result = if let Some(body) = body {
-            let mut request = agent.post(&url).header("Accept", "application/json");
-            for (name, value) in &headers {
-                request = request.header(name, value);
+        let result = match method {
+            "GET" | "DELETE" => {
+                let mut request = if method == "GET" {
+                    agent.get(&url)
+                } else {
+                    agent.delete(&url)
+                }
+                .header("Accept", "application/json");
+                for (name, value) in &headers {
+                    request = request.header(name, value);
+                }
+                request.call()
             }
-            request
-                .header("Content-Type", "application/json")
-                .send(body.to_string().as_bytes())
-        } else {
-            let mut request = agent.get(&url).header("Accept", "application/json");
-            for (name, value) in &headers {
-                request = request.header(name, value);
+            _ => {
+                let mut request = if method == "PUT" {
+                    agent.put(&url)
+                } else {
+                    agent.post(&url)
+                }
+                .header("Accept", "application/json");
+                for (name, value) in &headers {
+                    request = request.header(name, value);
+                }
+                match body {
+                    Some(body) => request
+                        .header("Content-Type", "application/json")
+                        .send(body.to_string().as_bytes()),
+                    None => request.send_empty(),
+                }
             }
-            request.call()
         };
 
         let mut response = match result {
@@ -427,7 +464,10 @@ impl HttpClient {
         error: &ureq::Error,
         write: bool,
     ) -> BrokerError {
-        let detail = self.scrubber.scrub(&format!("{method} {path}: {error}"));
+        // The transport's own text can quote the whole URL, and a signed one ends in the signature.
+        let detail = self
+            .scrubber
+            .scrub(&without_signature(&format!("{method} {path}: {error}")));
         if write {
             BrokerError::new(
                 ErrorKind::OutcomeUnknown,
@@ -465,7 +505,8 @@ impl HttpClient {
                 "These credentials do not have permission for that.",
             ),
             404 => BrokerError::new(ErrorKind::NotFound, "The broker could not find that."),
-            429 => BrokerError::new(
+            // 418 is a 429 that was ignored: an address ban, with the time left in `Retry-After`.
+            418 | 429 => BrokerError::new(
                 ErrorKind::RateLimited { retry_after_ms },
                 "The broker is rate limiting requests. Wait a moment.",
             ),
@@ -525,10 +566,34 @@ fn error_fields(body: &str) -> (Option<String>, Option<String>) {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    // A code may be text (`UNAUTHENTICATED`) or a number (`-2010`).
+    let code = text("code").or_else(|| text("error")).or_else(|| {
+        map.get("code")
+            .and_then(Value::as_i64)
+            .map(|n| n.to_string())
+    });
     (
-        text("message").or_else(|| text("error_description")),
-        text("code").or_else(|| text("error")),
+        text("message")
+            .or_else(|| text("msg"))
+            .or_else(|| text("error_description")),
+        code,
     )
+}
+
+/// `text` with the value of every `signature=` parameter taken out.
+fn without_signature(text: &str) -> String {
+    const KEY: &str = "signature=";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        out.push_str(&rest[..at + KEY.len()]);
+        out.push('…');
+        rest = &rest[at + KEY.len()..];
+        let skip = rest.chars().take_while(char::is_ascii_hexdigit).count();
+        rest = &rest[skip..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn retry_wait(error: &BrokerError, attempt: usize, random: u32) -> Duration {
@@ -737,7 +802,7 @@ mod tests {
             assert_eq!(server.request_count(), 1);
         }
         // A redirect or a status nobody listed: the request was delivered.
-        for status in [302_u16, 307, 418, 402] {
+        for status in [302_u16, 307, 405, 402] {
             let server = MockServer::start(move |_| {
                 Reply::json(status, "{}").with_header("Location", "http://127.0.0.1:1/elsewhere")
             });
@@ -982,5 +1047,20 @@ mod route_tests {
         );
         let agent = build_agent(&Route::Direct, Arc::new(crate::net::Direct)).unwrap();
         assert!(agent.config().proxy().is_none());
+    }
+
+    #[test]
+    fn a_text_code_wins_over_a_number_and_a_signature_is_never_quoted() {
+        let (message, code) =
+            error_fields(r#"{"error":"UNAUTHENTICATED","code":16,"message":"no"}"#);
+        assert_eq!(code.as_deref(), Some("UNAUTHENTICATED"));
+        assert_eq!(message.as_deref(), Some("no"));
+        let (message, code) = error_fields(r#"{"code":-2010,"msg":"refused"}"#);
+        assert_eq!(code.as_deref(), Some("-2010"));
+        assert_eq!(message.as_deref(), Some("refused"));
+        assert_eq!(
+            without_signature("GET /x?a=1&signature=0123abcdEF9 bad uri, signature=ff"),
+            "GET /x?a=1&signature=… bad uri, signature=…"
+        );
     }
 }

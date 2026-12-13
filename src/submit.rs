@@ -177,7 +177,7 @@ pub fn reconcile(
 ) -> Result<Reconciled> {
     own_account(connection, entry)?;
     let since = entry.created_ms.saturating_sub(LOOKBACK_MS);
-    match connection.find_by_client_id(&entry.client_id, since)? {
+    match connection.find_submission(&entry.client_id, &entry.draft.product, since)? {
         Some(order) => {
             // Found: it is live whether or not the journal can be told.
             match journal.resolve(
