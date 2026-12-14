@@ -138,6 +138,9 @@ mod stream_tests;
 mod leak_tests;
 
 #[cfg(test)]
+mod published_examples_tests;
+
+#[cfg(test)]
 mod conformance_tests {
     use super::fake::KrakenExchange;
     use crate::testing::conformance::run_all;

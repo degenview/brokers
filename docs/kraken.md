@@ -36,6 +36,12 @@ published:
     the stream ends that connection and the next one gets a new token. Both messages are tests.
   * On the public v2 socket the heartbeat arrived every second, starting about half a second after
     the first subscription was acknowledged.
+* **Kraken's own examples.** `published_examples_tests.rs` reads the example answer of every private
+  endpoint the adapter uses (key info, extended balance, open, closed and queried orders, trades,
+  fee volume, token, new order) from `testdata/published_examples.json`, copied from the OpenAPI
+  document. These are documentation examples, not captures; they showed that amounts may arrive as
+  JSON numbers where the schema says text (both are read) and that a margin order
+  (`"leverage": "5:1"`) comes back in `OpenOrders` like any other.
 * **The signature.** `signer.rs` reproduces the example in Kraken's authentication guide
   (private key `kQH5HW/...Xg==`, nonce `1616492376594`, the `AddOrder` form body, expected
   `API-Sign` `4/dpxb3i...LUQ==`) byte for byte. It is a test.
@@ -137,6 +143,11 @@ was being done (`Intent::Read`, `Validate`, `Write`):
 
 ## Limits, on purpose
 
+* **A margin order on the account is listed like a spot order.** The adapter trades spot only and
+  never places a margin order, but `OpenOrders` also returns orders placed elsewhere with leverage
+  (`descr.leverage` such as `5:1`). They are shown as ordinary open orders of their market, because
+  hiding an order that holds funds would be worse, and cancelling one works. Nothing marks them as
+  margin. A key used only for spot trading never meets one.
 * **Changing an order is `AmendOrder`, limit orders only.** It keeps the order's id and queue
   position where Kraken does. Only what changed is sent (`limit_price`, `order_qty`), and
   `post_only` is sent again for an order that is post-only. A stop-limit is not changed: Kraken's

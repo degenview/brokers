@@ -1,0 +1,305 @@
+{
+ "AddOrder": {
+  "Limit with conditional stop-loss": {
+   "descr": {
+    "close": "close position @ stop loss 22000.0 -> limit 21000.0",
+    "order": "buy 2.12340000 XBTUSD @ limit 25000.1 with 2:1 leverage"
+   },
+   "txid": [
+    "OUF4EM-FRGI2-MQMWZD"
+   ]
+  }
+ },
+ "BalanceEx": {
+  "XXBT": {
+   "balance": 1.2435,
+   "hold_trade": 0.8423
+  },
+  "ZUSD": {
+   "balance": 25435.21,
+   "hold_trade": 8249.76
+  }
+ },
+ "ClosedOrders": {
+  "closed": {
+   "O37652-RJWRT-IMO74O": {
+    "closetm": 1688148610.0482,
+    "cost": "0.00000",
+    "descr": {
+     "close": "",
+     "leverage": "none",
+     "order": "buy 0.00100000 XBTGBP @ limit 23667.0",
+     "ordertype": "stop-loss-limit",
+     "pair": "XBTGBP",
+     "price": "23667.0",
+     "price2": "0",
+     "type": "buy"
+    },
+    "expiretm": 0,
+    "fee": "0.00000",
+    "limitprice": "0.00000",
+    "misc": "",
+    "oflags": "fciq",
+    "opentm": 1688148493.7708,
+    "price": "0.00000",
+    "reason": "User requested",
+    "refid": "None",
+    "starttm": 0,
+    "status": "canceled",
+    "stopprice": "0.00000",
+    "trigger": "index",
+    "userref": 1,
+    "vol": "0.00100000",
+    "vol_exec": "0.00000000"
+   },
+   "O6YDQ5-LOMWU-37YKEE": {
+    "closetm": 1688148610.0477,
+    "cost": "0.00000",
+    "descr": {
+     "close": "",
+     "leverage": "none",
+     "order": "buy 0.00100000 XBTEUR @ limit 27743.0",
+     "ordertype": "take-profit-limit",
+     "pair": "XBTEUR",
+     "price": "27743.0",
+     "price2": "0",
+     "type": "buy"
+    },
+    "expiretm": 0,
+    "fee": "0.00000",
+    "limitprice": "0.00000",
+    "misc": "",
+    "oflags": "fciq",
+    "opentm": 1688148493.7708,
+    "price": "0.00000",
+    "reason": "User requested",
+    "refid": "None",
+    "starttm": 0,
+    "status": "canceled",
+    "stopprice": "0.00000",
+    "trigger": "index",
+    "userref": 36493663,
+    "vol": "0.00100000",
+    "vol_exec": "0.00000000"
+   }
+  },
+  "count": 2
+ },
+ "GetApiKeyInfo": {
+  "api_key": "4/SDrDBcOOPnm3nPlNfEMMJDeRcIVqPz+QhRxIodyZbI9po/aVRiHsgX",
+  "api_key_name": "my-api-key",
+  "created_time": "1772542900",
+  "iban": "AA88 N84G WOAK NMOI",
+  "ip_allowlist": [],
+  "last_used": "1772627061",
+  "modified_time": "1772543095",
+  "nonce": "1772627060997",
+  "nonce_window": "0",
+  "permissions": [
+   "query-funds",
+   "withdraw-funds",
+   "query-open-trades",
+   "modify-trades"
+  ],
+  "query_from": "0",
+  "query_to": "0",
+  "signing_alg": "v_1",
+  "valid_until": "0"
+ },
+ "GetWebSocketsToken": {
+  "expires": 900,
+  "token": "1Dwc4lzSwNWOAwkMdqhssNNFhs1ed606d1WcF3XfEMw"
+ },
+ "OpenOrders": {
+  "open": {
+   "OB5VMB-B4U2U-DK2WRW": {
+    "cost": "0.00000",
+    "descr": {
+     "close": "",
+     "leverage": "5:1",
+     "order": "buy 0.27500000 XBTUSD @ limit 14500.0 with 5:1 leverage",
+     "ordertype": "limit",
+     "pair": "XBTUSD",
+     "price": "14500.0",
+     "price2": "0",
+     "type": "buy"
+    },
+    "expiretm": 0,
+    "fee": "0.00000",
+    "limitprice": "0.00000",
+    "misc": "",
+    "oflags": "fciq",
+    "opentm": 1688665899.5699,
+    "price": "0.00000",
+    "refid": "None",
+    "starttm": 0,
+    "status": "open",
+    "stopprice": "0.00000",
+    "userref": 45326,
+    "vol": "0.27500000",
+    "vol_exec": "0.00000000"
+   },
+   "OQCLML-BW3P3-BUCMWZ": {
+    "cost": "11253.7",
+    "descr": {
+     "close": "",
+     "leverage": "none",
+     "order": "buy 1.25000000 XBTUSD @ limit 30010.0",
+     "ordertype": "limit",
+     "pair": "XBTUSD",
+     "price": "30010.0",
+     "price2": "0",
+     "type": "buy"
+    },
+    "expiretm": 0,
+    "fee": "0.00000",
+    "limitprice": "0.00000",
+    "misc": "",
+    "oflags": "fciq",
+    "opentm": 1688666559.8974,
+    "price": "30010.0",
+    "refid": "None",
+    "starttm": 0,
+    "status": "open",
+    "stopprice": "0.00000",
+    "trades": [
+     "TCCCTY-WE2O6-P3NB37"
+    ],
+    "userref": 0,
+    "vol": "1.25000000",
+    "vol_exec": "0.37500000"
+   }
+  }
+ },
+ "QueryOrders": {
+  "OBCMZD-JIEE7-77TH3F": {
+   "closetm": 1688665499.1922,
+   "cost": "27526.2",
+   "descr": {
+    "close": "",
+    "leverage": "none",
+    "order": "buy 1.25000000 XBTUSD @ limit 27500.0",
+    "ordertype": "stop-loss-limit",
+    "pair": "XBTUSD",
+    "price": "27500.0",
+    "price2": "0",
+    "type": "buy"
+   },
+   "expiretm": 0,
+   "fee": "26.2",
+   "limitprice": "0.00000",
+   "misc": "",
+   "oflags": "fciq",
+   "opentm": 1688665496.7808,
+   "price": "27500.0",
+   "reason": null,
+   "refid": "None",
+   "starttm": 0,
+   "status": "closed",
+   "stopprice": "0.00000",
+   "trades": [
+    "TZX2WP-XSEOP-FP7WYR"
+   ],
+   "trigger": "index",
+   "userref": 0,
+   "vol": "1.25000000",
+   "vol_exec": "1.25000000"
+  },
+  "OMMDB2-FSB6Z-7W3HPO": {
+   "closetm": 1688592012.2335,
+   "cost": "7500.0",
+   "descr": {
+    "close": "",
+    "leverage": "none",
+    "order": "sell 0.25000000 XBTUSD @ market",
+    "ordertype": "market",
+    "pair": "XBTUSD",
+    "price": "0",
+    "price2": "0",
+    "type": "sell"
+   },
+   "expiretm": 0,
+   "fee": "7.5",
+   "limitprice": "0.00000",
+   "misc": "",
+   "oflags": "fcib",
+   "opentm": 1688592012.2317,
+   "price": "30000.0",
+   "reason": null,
+   "refid": "None",
+   "starttm": 0,
+   "status": "closed",
+   "stopprice": "0.00000",
+   "trades": [
+    "TJUW2K-FLX2N-AR2FLU"
+   ],
+   "userref": 0,
+   "vol": "0.25000000",
+   "vol_exec": "0.25000000"
+  }
+ },
+ "TradeVolume": {
+  "asset_class": "currency",
+  "currency": "ZUSD",
+  "fees": {
+   "XXBTZUSD": {
+    "fee": "0.1000",
+    "maxfee": "0.2600",
+    "minfee": "0.1000",
+    "nextfee": null,
+    "nextvolume": null,
+    "tiervolume": "10000000.0000"
+   }
+  },
+  "fees_maker": {
+   "XXBTZUSD": {
+    "fee": "0.0000",
+    "maxfee": "0.1600",
+    "minfee": "0.0000",
+    "nextfee": null,
+    "nextvolume": null,
+    "tiervolume": "10000000.0000"
+   }
+  },
+  "inputs": {
+   "domain_assets_on_platform": "0.0000",
+   "domain_futures_volume_30d": "0.0000",
+   "domain_spot_volume_30d": "200709587.4223"
+  },
+  "volume": "200709587.4223"
+ },
+ "TradesHistory": {
+  "trades": {
+   "TCWJEG-FL4SZ-3FKGH6": {
+    "cost": "300.10000",
+    "fee": "0.00000",
+    "maker": true,
+    "margin": "0.00000",
+    "misc": "",
+    "ordertxid": "OQCLML-BW3P3-BUCMWZ",
+    "ordertype": "limit",
+    "pair": "XXBTZUSD",
+    "price": "30010.00000",
+    "time": 1688667769.6396,
+    "trade_id": 39482674,
+    "type": "buy",
+    "vol": "0.01000000"
+   },
+   "THVRQM-33VKH-UCI7BS": {
+    "cost": "600.20000",
+    "fee": "0.00000",
+    "maker": true,
+    "margin": "0.00000",
+    "misc": "",
+    "ordertxid": "OQCLML-BW3P3-BUCMWZ",
+    "ordertype": "limit",
+    "pair": "XXBTZUSD",
+    "price": "30010.00000",
+    "time": 1688667796.8802,
+    "trade_id": 40274859,
+    "type": "buy",
+    "vol": "0.02000000"
+   }
+  }
+ }
+}
