@@ -311,8 +311,11 @@ pub fn order_from(txid: &str, dto: &OrderDto, product: PairLookup<'_>) -> Option
     });
     let filled_size = non_negative(&dto.vol_exec);
     let filled_value = non_negative(&dto.cost);
-    let average_price = positive(&dto.price)
-        .or_else(|| (filled_size > Decimal::ZERO).then(|| filled_value / filled_size));
+    let average_price = positive(&dto.price).or_else(|| {
+        (filled_size > Decimal::ZERO)
+            .then(|| filled_value.checked_div(filled_size))
+            .flatten()
+    });
     let (limit_price, stop_price) = match kind {
         OrderType::Limit => (positive(&dto.descr.price), None),
         // `price` is the trigger, `price2` the limit.
@@ -379,9 +382,16 @@ pub fn fill_from(txid: &str, dto: &TradeDto, product: PairLookup<'_>) -> Option<
         order_id: OrderId::new(&dto.ordertxid),
         product: product(&dto.pair),
         side: side_from(&dto.side)?,
-        price: parse_decimal(&dto.price)?,
-        size: parse_decimal(&dto.vol)?,
-        fee: parse_decimal(&dto.fee).unwrap_or(Decimal::ZERO),
+        // A trade has a price and a size above zero and a fee that is not a credit; a figure that
+        // says otherwise is not read as a fill, rather than valuing a position at a negative
+        // price. (An absent fee is none.)
+        price: parse_decimal(&dto.price).filter(|price| *price > Decimal::ZERO)?,
+        size: parse_decimal(&dto.vol).filter(|size| *size > Decimal::ZERO)?,
+        fee: if dto.fee.trim().is_empty() {
+            Decimal::ZERO
+        } else {
+            parse_decimal(&dto.fee).filter(|fee| *fee >= Decimal::ZERO)?
+        },
         liquidity: Some(if dto.maker {
             Liquidity::Maker
         } else {
@@ -389,6 +399,21 @@ pub fn fill_from(txid: &str, dto: &TradeDto, product: PairLookup<'_>) -> Option<
         }),
         time_ms: seconds_to_ms(dto.time),
     })
+}
+
+/// What can still be spent of an asset: `balance + credit - credit_used - hold_trade` (Kraken's
+/// formula, `BalanceEx`), never below zero, or `None` if a figure is too large to add.
+pub fn spendable(
+    balance: Decimal,
+    credit: Decimal,
+    credit_used: Decimal,
+    held: Decimal,
+) -> Option<Decimal> {
+    let available = balance
+        .checked_add(credit)?
+        .checked_sub(credit_used)?
+        .checked_sub(held)?;
+    Some(available.max(Decimal::ZERO))
 }
 
 /// What the connection needs to remember about a market besides its [`ProductSpec`].

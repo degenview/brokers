@@ -9,7 +9,7 @@ use super::BASE_URL;
 use super::api::Api;
 use super::descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_PRIVATE_KEY, ID};
 use super::mapping::{
-    PairNames, balance_asset, common_asset, guessed_altname, spec_from, symbol_of,
+    PairNames, balance_asset, common_asset, guessed_altname, spec_from, spendable, symbol_of,
 };
 use super::signer::KrakenSigner;
 use super::stream::{self, WS_URL};
@@ -292,7 +292,7 @@ impl KrakenConnection {
             map.as_ref()
                 .and_then(|entries| entries.values().next())
                 .and_then(|tier| parse_decimal(&tier.fee))
-                .map(|fee| fee / Decimal::ONE_HUNDRED)
+                .and_then(|fee| fee.checked_div(Decimal::ONE_HUNDRED))
         };
         // A market not on a maker/taker schedule has only `fees`: the one rate for both.
         let taker = percent(&dto.fees);
@@ -330,11 +330,18 @@ impl Connection for KrakenConnection {
             let held = parse_decimal(&dto.hold_trade).unwrap_or(Decimal::ZERO);
             let credit = parse_decimal(&dto.credit).unwrap_or(Decimal::ZERO);
             let credit_used = parse_decimal(&dto.credit_used).unwrap_or(Decimal::ZERO);
-            // Kraken's own formula for what can still be spent.
-            let available = (balance + credit - credit_used - held).max(Decimal::ZERO);
+            // Kraken's own formula for what can still be spent. A figure too large to add is not
+            // read as a balance (it would otherwise panic the connection's thread).
+            let Some(available) = spendable(balance, credit, credit_used, held) else {
+                continue;
+            };
             let entry = by_asset.entry(asset).or_default();
-            entry.0 += available;
-            entry.1 += held;
+            let (Some(total), Some(total_held)) =
+                (entry.0.checked_add(available), entry.1.checked_add(held))
+            else {
+                continue;
+            };
+            *entry = (total, total_held);
         }
         Ok(by_asset
             .into_iter()

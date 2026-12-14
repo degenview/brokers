@@ -64,10 +64,10 @@ pub(super) fn estimate(
                 size: OrderSize::Quote(amount),
             },
             price,
-        ) => (price.map(|p| *amount / p), Some(*amount)),
+        ) => (price.and_then(|p| amount.checked_div(p)), Some(*amount)),
         (_, Some(price)) => {
             let base = draft.base_size();
-            (base, base.map(|b| b * price))
+            (base, base.and_then(|b| b.checked_mul(price)))
         }
         (_, None) => (draft.base_size(), None),
     };
@@ -98,7 +98,7 @@ pub(super) fn estimate(
     };
     let fees = match (rates, takes, quote) {
         (Some(rates), Some(takes), Some(quote)) => {
-            Some(quote * if takes { rates.taker } else { rates.maker })
+            quote.checked_mul(if takes { rates.taker } else { rates.maker })
         }
         _ => None,
     };

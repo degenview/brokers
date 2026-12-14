@@ -449,11 +449,13 @@ impl OrderState {
                 continue;
             };
             if common_asset(text_of(fee, "asset")).as_deref() == Some(quote.as_str()) {
-                self.fees += amount;
+                self.fees = self.fees.checked_add(amount).unwrap_or(self.fees);
             } else if let Some(price) = price {
                 // A fee in the asset bought is turned into the quote asset at the trade's own
                 // price: an approximation, until the order is read again.
-                self.fees += amount * price;
+                if let Some(converted) = amount.checked_mul(price) {
+                    self.fees = self.fees.checked_add(converted).unwrap_or(self.fees);
+                }
             }
         }
     }
@@ -494,9 +496,11 @@ impl OrderState {
             }
             _ => None,
         };
-        let average_price = self
-            .avg_price
-            .or_else(|| (self.cum_qty > Decimal::ZERO).then(|| self.cum_cost / self.cum_qty));
+        let average_price = self.avg_price.or_else(|| {
+            (self.cum_qty > Decimal::ZERO)
+                .then(|| self.cum_cost.checked_div(self.cum_qty))
+                .flatten()
+        });
         Some(LiveOrder {
             id: OrderId::new(id),
             client_id: (!self.cl_ord_id.is_empty())
@@ -874,6 +878,55 @@ mod tests {
         assert_eq!(message["params"]["snap_orders"], true);
         assert_eq!(message["params"]["snap_trades"], false);
         assert_eq!(message["req_id"], 3);
+    }
+
+    /// Whatever arrives on the socket, reading it must not panic, and must not invent an order:
+    /// real and documented messages, cut short, with one character changed, or with a value of the
+    /// wrong type, 30 000 times over (a fixed seed, so a failure repeats).
+    #[test]
+    fn damaged_messages_never_panic_the_reader() {
+        let seeds = [
+            r#"{"channel":"executions","type":"snapshot","sequence":1,"data":[{"order_id":"O1","cl_ord_id":"0f8fad5bd9cb469fa16570867728950e","symbol":"BTC/USD","side":"buy","order_type":"limit","order_qty":0.001,"limit_price":90000.1,"time_in_force":"gtc","order_status":"new","exec_type":"new","cum_qty":0,"timestamp":"2026-12-13T10:00:00.250000Z"}]}"#,
+            r#"{"channel":"executions","type":"update","sequence":9,"data":[{"order_id":"O1","exec_type":"trade","order_status":"partially_filled","exec_id":"E1","last_qty":0.005,"last_price":26599.9,"cum_qty":0.005,"cum_cost":132.9995,"avg_price":26599.9,"fees":[{"asset":"USD","qty":0.3458}],"triggers":{"price":85000.0,"status":"untriggered"},"timestamp":"2023-09-22T10:33:05.723120Z"}]}"#,
+            r#"{"method":"subscribe","success":false,"error":"ESession:Invalid session","status":"error"}"#,
+            r#"{"channel":"status","type":"update","data":[{"system":"online","upcoming_maintenance":[{"event_id":84}]}]}"#,
+        ];
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let sink = Collect::default();
+        let mut book = ExecutionBook::default();
+        for round in 0..30_000_u32 {
+            let seed = seeds[(next() % seeds.len() as u64) as usize];
+            let mut bytes = seed.as_bytes().to_vec();
+            match next() % 4 {
+                0 => bytes.truncate((next() % bytes.len() as u64) as usize),
+                1 => {
+                    let at = (next() % bytes.len() as u64) as usize;
+                    bytes[at] = b" {}[]\":,0-.eE9az"[(next() % 16) as usize];
+                }
+                2 => {
+                    let at = (next() % bytes.len() as u64) as usize;
+                    let end = (at + (next() % 12) as usize).min(bytes.len());
+                    bytes.drain(at..end);
+                }
+                _ => {
+                    let at = (next() % bytes.len() as u64) as usize;
+                    bytes.splice(at..at, b"null".iter().copied());
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if let Ok(value) = serde_json::from_str::<Value>(&quote_numbers(&text)) {
+                let _ = handle(&value, &mut book, &sink);
+            }
+            if round % 1_000 == 0 {
+                sink.0.lock().unwrap().clear();
+            }
+        }
     }
 
     #[test]

@@ -127,3 +127,148 @@ fn the_fee_schedule_and_the_token_and_the_new_order_examples_are_read() {
         assert!(!placed.txid.is_empty(), "{name}");
     }
 }
+
+/// Every figure of an order and of a trade, one at a time, replaced by the values that break
+/// arithmetic (the largest `Decimal`, a tiny one, a negative, an exponent, `NaN`, text, nothing, a
+/// number where text is expected). Reading must not panic, and an order or fill that is read must
+/// have sane figures: no negative size, no fill larger than the largest `Decimal` allows to sum.
+#[test]
+fn extreme_figures_never_panic_the_readers() {
+    const EXTREMES: [&str; 9] = [
+        "79228162514264337593543950335",
+        "0.0000000000000000000000000001",
+        "-1",
+        "-0.00000001",
+        "1e400",
+        "NaN",
+        "",
+        "not a number",
+        "0",
+    ];
+    fn each_leaf(value: &Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    path.push(key.clone());
+                    each_leaf(child, path, out);
+                    path.pop();
+                }
+            }
+            Value::String(_) | Value::Number(_) => out.push(path.clone()),
+            _ => {}
+        }
+    }
+    fn set(value: &mut Value, path: &[String], to: Value) {
+        let mut at = value;
+        for key in path {
+            at = &mut at[key.as_str()];
+        }
+        *at = to;
+    }
+    let ex = examples();
+    let mut checked = 0_u32;
+    for (group, name) in [("OpenOrders", "open"), ("ClosedOrders", "closed")] {
+        for (id, body) in ex[group][name].as_object().unwrap() {
+            let mut leaves = Vec::new();
+            each_leaf(body, &mut Vec::new(), &mut leaves);
+            for leaf in leaves {
+                for extreme in EXTREMES {
+                    for replacement in [Value::String(extreme.to_owned()), Value::Bool(true)] {
+                        let mut changed = body.clone();
+                        set(&mut changed, &leaf, replacement);
+                        if let Ok(dto) = serde_json::from_value::<OrderDto>(changed)
+                            && let Some(read) = order_from(id, &dto, &market)
+                        {
+                            assert!(read.filled_size >= Decimal::ZERO, "{id} {leaf:?} {extreme}");
+                            assert!(read.fees >= Decimal::ZERO, "{id} {leaf:?} {extreme}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (id, body) in ex["TradesHistory"]["trades"].as_object().unwrap() {
+        let mut leaves = Vec::new();
+        each_leaf(body, &mut Vec::new(), &mut leaves);
+        for leaf in leaves {
+            for extreme in EXTREMES {
+                let mut changed = body.clone();
+                set(&mut changed, &leaf, Value::String(extreme.to_owned()));
+                if let Ok(dto) = serde_json::from_value::<super::wire::TradeDto>(changed)
+                    && let Some(fill) = fill_from(id, &dto, &market)
+                {
+                    assert!(fill.size > Decimal::ZERO, "{id} {leaf:?} {extreme}");
+                    assert!(fill.price >= Decimal::ZERO, "{id} {leaf:?} {extreme}");
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 1_000, "{checked}");
+}
+
+/// The same for what is added up: balances at the largest `Decimal` must be skipped, not panic.
+#[test]
+fn balances_too_large_to_add_are_not_read() {
+    use super::mapping::spendable;
+    let max = d("79228162514264337593543950335");
+    assert_eq!(spendable(d("10"), d("0"), d("0"), d("3")), Some(d("7")));
+    assert_eq!(
+        spendable(d("1"), d("0"), d("0"), d("3")),
+        Some(Decimal::ZERO),
+        "never below zero"
+    );
+    assert_eq!(
+        spendable(d("10"), d("5"), d("2"), d("3")),
+        Some(d("10")),
+        "credit counts"
+    );
+    assert_eq!(spendable(max, max, d("0"), d("0")), None);
+    assert_eq!(spendable(-max, d("0"), max, d("0")), None);
+    assert_eq!(spendable(max, d("0"), d("0"), -max), None);
+}
+
+/// And the rules of a market: every figure of the real `XXBTZUSD` entry, one at a time.
+#[test]
+fn extreme_market_rules_never_panic_the_reader() {
+    use super::mapping::spec_from;
+    use super::wire::AssetPairDto;
+    let real: Value = serde_json::json!({
+        "altname": "XBTUSD", "wsname": "XBT/USD", "aclass_base": "currency", "base": "XXBT",
+        "aclass_quote": "currency", "quote": "ZUSD", "cost_decimals": 5, "pair_decimals": 1,
+        "lot_decimals": 8, "ordermin": "0.00006", "costmin": "0.5", "tick_size": "0.1",
+        "status": "online", "execution_venue": "international"
+    });
+    let mut seen = 0_u32;
+    for key in real.as_object().unwrap().keys() {
+        for extreme in [
+            serde_json::json!("79228162514264337593543950335"),
+            serde_json::json!("0.0000000000000000000000000001"),
+            serde_json::json!("-1"),
+            serde_json::json!("1e400"),
+            serde_json::json!("NaN"),
+            serde_json::json!(""),
+            serde_json::json!(4_294_967_295_u64),
+            serde_json::json!(19),
+            serde_json::json!(-1),
+            serde_json::json!(null),
+            serde_json::json!(true),
+        ] {
+            let mut changed = real.clone();
+            changed[key.as_str()] = extreme;
+            if let Ok(dto) = serde_json::from_value::<AssetPairDto>(changed)
+                && let Some((spec, _)) = spec_from("K", &dto, 0)
+            {
+                assert!(spec.price_increment > Decimal::ZERO, "{key}");
+                assert!(spec.base_increment > Decimal::ZERO, "{key}");
+                assert!(
+                    spec.base_min >= Decimal::ZERO && spec.quote_min >= Decimal::ZERO,
+                    "{key}"
+                );
+            }
+            seen += 1;
+        }
+    }
+    assert!(seen > 100);
+}

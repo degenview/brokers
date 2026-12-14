@@ -850,3 +850,24 @@ fn a_client_id_is_found_however_kraken_writes_it_back() {
         "put into the form we send"
     );
 }
+
+/// A ticket typed with the largest numbers a `Decimal` holds must come back as an error or a
+/// preview without an estimate, never as a panic on the connection's thread.
+#[test]
+fn a_preview_of_absurd_figures_does_not_panic() {
+    let exchange = KrakenExchange::start();
+    let connection = connect(&exchange);
+    let max = "79228162514264337593543950335";
+    let tiny = "0.00000001";
+    for (size, price) in [(max, max), (max, tiny), (tiny, max), ("2", max), (max, "2")] {
+        let _ = connection.preview(&limit_draft(size, price));
+    }
+    let market_quote = OrderDraft {
+        product: ProductId::new("BTC/USD"),
+        side: Side::Buy,
+        kind: OrderKind::Market {
+            size: OrderSize::Quote(d(max)),
+        },
+    };
+    let _ = connection.preview(&market_quote);
+}
