@@ -93,10 +93,13 @@ impl KrakenSigner {
     /// The next nonce: the corrected clock in milliseconds, or one more than the last nonce if the
     /// clock has not moved past it (two calls in a millisecond, or a clock stepped backwards).
     pub fn next_nonce(&self) -> u64 {
-        let wanted = u64::try_from(self.server_now_ms()).unwrap_or(0);
+        // A clock that cannot be read as a positive number of milliseconds never lowers the nonce:
+        // the counter alone then supplies it.
+        let clock = u64::try_from(self.server_now_ms()).ok();
         let mut last = self.last_nonce.load(Ordering::SeqCst);
         loop {
-            let taken = wanted.max(last.saturating_add(1));
+            let next = last.saturating_add(1);
+            let taken = clock.map_or(next, |now| now.max(next));
             match self.last_nonce.compare_exchange_weak(
                 last,
                 taken,
@@ -212,15 +215,22 @@ mod tests {
         KrakenSigner::new("the-api-key", DOC_KEY, Arc::new(SystemClock)).unwrap()
     }
 
+    /// The nonce of a form body, read from the body as Kraken reads it (the first field).
+    fn nonce_of(body: &str) -> u64 {
+        body.split('&')
+            .next()
+            .and_then(|first| first.strip_prefix("nonce="))
+            .and_then(|digits| digits.parse().ok())
+            .expect("a body starts with its nonce")
+    }
+
     #[test]
     fn the_signature_matches_krakens_documented_example() {
         // From docs.kraken.com, "Authentication": private key, nonce, encoded payload, URI path and
         // the API-Sign that goes with them. The one verified fact in this adapter's wire format.
-        let signature = signer().sign(
-            "/0/private/AddOrder",
-            1_616_492_376_594,
-            "nonce=1616492376594&ordertype=limit&pair=XBTUSD&price=37500&type=buy&volume=1.25",
-        );
+        let body =
+            "nonce=1616492376594&ordertype=limit&pair=XBTUSD&price=37500&type=buy&volume=1.25";
+        let signature = signer().sign("/0/private/AddOrder", nonce_of(body), body);
         assert_eq!(
             signature,
             "4/dpxb3iT4tp/ZCVEwSnEsLxx0bqyhLpdfOpc6fn7OR8+UClSV5n9E6aSS8MPtnRfp32bAb0nmbRn6H8ndwLUQ=="
@@ -262,13 +272,7 @@ mod tests {
         ];
         let signer = signer();
         for (path, body, expected) in cases {
-            let nonce: u64 = body
-                .split('&')
-                .next()
-                .and_then(|first| first.strip_prefix("nonce="))
-                .and_then(|digits| digits.parse().ok())
-                .expect("a body starts with its nonce");
-            assert_eq!(signer.sign(path, nonce, body), expected, "{path}");
+            assert_eq!(signer.sign(path, nonce_of(body), body), expected, "{path}");
         }
     }
 
