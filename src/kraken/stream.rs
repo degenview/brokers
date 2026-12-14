@@ -1053,6 +1053,19 @@ mod tests {
         );
     }
 
+    /// An order reported `filled` while nothing of it is known to have filled is not believed to be
+    /// filled: it is shown as unknown, and the next read of the order says what it is.
+    #[test]
+    fn a_filled_report_with_nothing_filled_is_not_believed() {
+        let mut book = ExecutionBook::default();
+        orders(&mut book, "update", json!([full("O1")]));
+        let filled = json!({"order_id": "O1", "exec_type": "filled", "order_status": "filled",
+            "timestamp": "2026-12-14T10:00:00.000000Z"});
+        let (found, _) = orders(&mut book, "update", json!([filled]));
+        assert_eq!(found[0].status, OrderStatus::Unknown);
+        assert_eq!(found[0].filled_size, Decimal::ZERO);
+    }
+
     #[test]
     fn a_reason_is_scrubbed_flattened_and_cut() {
         let scrubber = Scrubber::new(["the-api-key", "the-ws-token"]);
