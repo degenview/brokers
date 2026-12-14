@@ -7,7 +7,7 @@ description = "A venue-neutral trading model and broker adapters for DegenView, 
 license = "GPL-3.0-only"
 repository = "https://github.com/degenview/brokers"
 readme = "README.md"
-keywords = ["trading", "broker", "coinbase", "binance", "kraken", "degenview"]
+keywords = ["trading", "coinbase", "binance", "kraken", "degenview"]
 categories = ["api-bindings", "finance"]
 # Only what a consumer needs: no CI, no agent notes.
 include = ["/src", "/docs", "/README.md", "/LICENSE", "/Cargo.toml"]
