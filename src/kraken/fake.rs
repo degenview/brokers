@@ -890,6 +890,14 @@ fn serve_socket(stream: std::net::TcpStream, inner: &StreamInner) {
                     if inner.silent.load(Ordering::SeqCst) {
                         continue;
                     }
+                    if request["method"] == "ping" {
+                        // As the real server does, on this socket too.
+                        let _ = socket.send(tungstenite::Message::text(
+                            json!({"method": "pong", "req_id": request["req_id"],
+                                "time_in": now_rfc3339(), "time_out": now_rfc3339()})
+                            .to_string(),
+                        ));
+                    }
                     if request["method"] == "subscribe" {
                         let token = request["params"]["token"].as_str().unwrap_or_default();
                         let known = inner

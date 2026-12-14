@@ -224,9 +224,13 @@ was being done (`Intent::Read`, `Validate`, `Write`):
   strings; amounts are then read as exact decimals. See "Inferred" for the residual risk.
 * Fees of a trade are collected per order and de-duplicated by `exec_id`, so a repeated event does
   not count a fee twice.
-* The silence limit is the shared `max_silence`. Kraken sends a `heartbeat` about once a second
-  when nothing else is sent (documented); the adapter pings at half the limit, and a connection that
-  is quiet longer than the limit is dropped and replaced.
+* The silence limit is the shared `max_silence`. Kraken documents a `heartbeat` about once a second
+  on a subscription, but no client or capture shows one on the private `executions` channel, and a
+  live `ws-auth` connection that had only connected sent none in forty seconds (2026-12-14). So the
+  adapter does not rely on it: after half the limit of quiet it sends Kraken's own
+  `{"method":"ping"}`, which `ws-auth` answers with `{"method":"pong"}` (seen live, as is the answer
+  to a WebSocket ping frame), and any frame counts as proof of life. A connection that is quiet
+  longer than the limit despite that is dropped and replaced.
 * Without the WebSocket permission `open_stream` is a permission error; the runtime then polls
   every minute and the key does not trade.
 
@@ -247,8 +251,9 @@ was being done (`Intent::Read`, `Validate`, `Write`):
 * **Numbers on the wire.** That every amount arrives as a JSON number that `quote_numbers` can turn
   into an exact decimal. If Kraken writes a number in exponent form with many digits the digits are
   Kraken's, not ours, but nothing has been seen. A string amount is read the same way.
-* **Heartbeat.** That a quiet `executions` connection still receives `heartbeat` messages, and how
-  long Kraken waits before closing a connection that sends nothing.
+* **Heartbeat.** Whether a subscribed `executions` connection receives `heartbeat` messages at all
+  (the adapter no longer needs them), and how long Kraken waits before closing a connection that
+  sends nothing (forty seconds with no subscription was tolerated).
 * **Fee asset.** That `fees[].asset` is a currency code that can be told from the base or quote
   asset by its common name, and that a base-asset fee is in the base asset's own units.
 * **`AmendOrder` `order_qty`.** Sent as the new total of the order. If Kraken reads it as the
@@ -303,3 +308,28 @@ then a small post-only limit far from the market, then its amend and cancel, wit
 * JSON or form body for private calls: does it matter for any endpoint?
 * Does `AmendOrder` accept `order_qty` as a total, and is the order's queue position kept?
 * Does `ClosedOrders` with a `cl_ord_id` filter search all time or the most recent page only?
+
+## Compared with other clients (2026-12-14)
+
+The requests this adapter sends were compared with what ccxt, Kraken's own CLI and Rust SDK,
+python-kraken-sdk, nautilus_trader, Kraken.Net, hummingbot and XChange send (read from their source
+and issues, not run). Agreements: form-encoded bodies signed as sent; the nonce re-made on every
+retry; `AddOrder` sent once and verified by `cl_ord_id` after an unknown outcome; plain decimal
+strings cut to `lot_decimals` and `pair_decimals`; `start` and `end` in whole seconds; `txid` for
+amend and cancel; a fresh WebSocket token per connection and `snap_orders: true` on every
+(re)subscribe; fills de-duplicated on `exec_id`; amounts read as exact decimals.
+
+Differences, none changed:
+
+* **Nonce scale.** This adapter uses milliseconds, kept strictly increasing. Others use nanoseconds
+  (kraken-cli), 1e8 per second (python-kraken-sdk) or ticks (Kraken.Net). Kraken refuses a nonce
+  below the largest the key has seen, so a key that another program has used with a larger scale
+  fails here with `EAPI:Invalid nonce`; the adapter says to give DegenView a key of its own.
+* **`trading_agreement=agree`.** Only Kraken.Net sends it (added for a German account in 2022). Not
+  sent here; an account that needs it would see a refusal at the first order.
+* **Pair spelling.** The alternate name (`XBTUSD`), as hummingbot does; ccxt sends the internal id
+  and Kraken.Net the `wsname`. Kraken accepts all three.
+* **`sequence`.** Only Kraken's own Rust SDK checks it, and does not recover itself. Here a missed
+  message shows as an order the stream was not told the whole of, which makes the runtime re-read.
+* **Not done by any client or here:** refreshing the WebSocket token during a connection.
+

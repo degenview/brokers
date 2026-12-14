@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tungstenite::Message;
 
 use super::api::Api;
@@ -193,6 +193,9 @@ fn session(
     let subscribe_deadline = Instant::now() + silence;
     let mut subscribed = false;
     let mut book = ExecutionBook::default();
+    // When anything last arrived and when we last asked Kraken to answer, for `keep_alive`.
+    let mut heard = Instant::now();
+    let mut asked = heard;
     loop {
         if stop.load(Ordering::Acquire) {
             let _ = socket.close(None);
@@ -208,8 +211,14 @@ fn session(
                 "the server did not answer the subscription".to_owned(),
             );
         }
+        if let Err(error) = keep_alive(&mut socket, silence, heard, &mut asked) {
+            return Ended::Failed(scrubber, format!("the connection failed: {error}"));
+        }
         let message = match health.read(&mut socket) {
-            Ok(Some(message)) => message,
+            Ok(Some(message)) => {
+                heard = Instant::now();
+                message
+            }
             Ok(None) => continue,
             Err(error) => {
                 return Ended::Failed(scrubber, format!("the connection failed: {error}"));
@@ -236,6 +245,31 @@ fn session(
             Handled::Subscribed | Handled::Done => {}
         }
     }
+}
+
+/// Asks Kraken to answer, so that a quiet account is not taken for a dead connection.
+///
+/// Kraken sends `heartbeat` messages about once a second on a *public* subscription, but nothing
+/// says it does so on the private `executions` channel, and a connection that has only made the
+/// subscription has none (seen: forty quiet seconds on `ws-auth` with nothing after `status`).
+/// Its own `{"method":"ping"}` is answered with `{"method":"pong"}` there (seen), so a ping after
+/// half the silence limit makes the answer the proof of life, whatever the heartbeats do.
+fn keep_alive(
+    socket: &mut crate::ws::Socket,
+    silence: Duration,
+    heard: Instant,
+    asked: &mut Instant,
+) -> Result<(), tungstenite::Error> {
+    let now = Instant::now();
+    let half = silence / 2;
+    if now.duration_since(heard) >= half && now.duration_since(*asked) >= half {
+        *asked = now;
+        let id = REQUEST.fetch_add(1, Ordering::Relaxed);
+        socket.send(Message::text(
+            json!({"method": "ping", "req_id": id}).to_string(),
+        ))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]

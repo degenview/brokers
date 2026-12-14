@@ -244,6 +244,32 @@ fn a_quiet_account_stays_connected_on_the_servers_heartbeats() {
     handle.stop();
 }
 
+/// Kraken is not known to send heartbeats on the private channel, so a quiet account must not
+/// depend on them: the adapter asks, and the answer is what shows the connection alive.
+#[test]
+fn a_quiet_account_stays_connected_without_any_heartbeat_by_asking_for_a_pong() {
+    let exchange = KrakenExchange::start();
+    exchange.stream.stop_heartbeats();
+    let sink = Arc::new(Collector::default());
+    let mut handle = connection(&exchange).open_stream(sink.clone()).unwrap();
+    sink.wait_for("connected", |e| connected_count(e) == 1);
+    std::thread::sleep(Duration::from_millis(1600));
+    assert_eq!(sink.events(), [StreamEvent::Connected]);
+    assert_eq!(
+        exchange.stream.connections(),
+        1,
+        "one connection the whole time"
+    );
+    let pings = exchange
+        .stream
+        .requests()
+        .iter()
+        .filter(|r| r["method"] == "ping")
+        .count();
+    assert!(pings >= 2, "it asked while quiet, not before: {pings}");
+    handle.stop();
+}
+
 #[test]
 fn a_feed_that_loses_its_heartbeat_is_noticed_and_replaced() {
     let exchange = KrakenExchange::start();
