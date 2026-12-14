@@ -13,7 +13,7 @@ change: it draws from the broker's `Descriptor` and the neutral model.
    the user, docs URL, `ClientIdRules` (maximum length; whether reusing an id returns the existing
    order), the market-data source whose symbols it trades, its `AccountModel`, whether orders move
    real money (`real_money`; `false` for a sandbox or other test environment, so the interface does
-   not call it live), and the minimum gap between requests.
+   not call it live), whether it is still `experimental` (not yet checked with a real key), and the minimum gap between requests.
 3. **Signer.** Implement `auth::RequestSigner` for the way it authenticates (a signed token, an
    HMAC over the query, an HMAC with a nonce). Per-broker signers live in the broker's module.
    Never include a secret in an error; build every error through `http::HttpClient` or a

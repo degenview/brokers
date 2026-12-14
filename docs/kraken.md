@@ -7,6 +7,10 @@ Futures (other hosts, other signing), not margin, Earn / staking, tokenized stoc
 published test vector), the Spot REST OpenAPI document and the WebSocket v2 documentation. Kraken
 moves these pages; re-check before relying on a detail.
 
+**Experimental.** The descriptor says `experimental = true`, and the application shows the badge,
+until a read-only key has been run through the first live run described under "What could not be
+tested live". Then the flag goes.
+
 **Nothing that needs an API key was run against the live service.** The fake exchange in
 `src/kraken/fake.rs` is *constructed, not observed*: it is written from the documentation and
 answers the way the documentation says Kraken does. Everything under "Inferred" is untested against

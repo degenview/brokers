@@ -107,6 +107,7 @@ mod tests {
     #[test]
     fn the_descriptor_is_real_money_with_two_secret_fields() {
         assert!(DESCRIPTOR.real_money);
+        assert!(!DESCRIPTOR.experimental);
         assert_eq!(DESCRIPTOR.credential_fields.len(), 2);
         assert!(DESCRIPTOR.credential_fields.iter().all(|f| f.secret));
         assert_eq!(DESCRIPTOR.client_id.max_len, 36);

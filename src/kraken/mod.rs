@@ -113,6 +113,8 @@ mod tests {
     #[test]
     fn the_descriptor_is_real_money_with_two_secret_fields() {
         assert!(DESCRIPTOR.real_money);
+        // Until a read-only key has been run against it (docs/kraken.md, "What could not be tested live").
+        assert!(DESCRIPTOR.experimental);
         assert_eq!(DESCRIPTOR.credential_fields.len(), 2);
         assert!(DESCRIPTOR.credential_fields.iter().all(|f| f.secret));
         assert_eq!(
