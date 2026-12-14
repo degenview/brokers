@@ -119,3 +119,20 @@ mod tests {
         assert_eq!(DESCRIPTOR.market_source, "okx");
     }
 }
+
+#[cfg(test)]
+mod conformance_tests {
+    use super::fake::OkxExchange;
+    use crate::testing::conformance::run_all;
+
+    #[test]
+    fn okx_passes_the_shared_conformance_suite() {
+        run_all(|| Box::new(OkxExchange::start()));
+    }
+
+    /// The same, with the exchange pushing every order as it is created and cancelled.
+    #[test]
+    fn okx_passes_the_suite_when_the_stream_announces_creations() {
+        run_all(|| Box::new(OkxExchange::start_pushing()));
+    }
+}
