@@ -430,6 +430,10 @@ impl Connection for AlpacaConnection {
         self.do_find(client_id)
     }
 
+    fn replacement_of(&self, order: &LiveOrder) -> Result<Option<OrderId>> {
+        self.do_replacement_of(order)
+    }
+
     fn fee_summary(&self) -> Result<FeeSummary> {
         Ok(FeeSummary {
             tier: "Commission-free US stocks and ETFs".to_owned(),

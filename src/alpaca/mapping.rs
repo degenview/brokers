@@ -124,6 +124,12 @@ pub fn order_body(draft: &OrderDraft, client_id: &str) -> Result<Value> {
     body.insert("symbol".into(), json!(draft.product.as_str()));
     body.insert("side".into(), json!(side_text(draft.side)));
     body.insert("client_order_id".into(), json!(client_id));
+    // A sale only closes a position. Alpaca refuses a `sell_to_close` that would open a short
+    // ("position intent mismatch"), so a position closed elsewhere between the preview and the
+    // send cannot turn the confirmed sale into a short. (Measured on a paper account.)
+    if draft.side == Side::Sell {
+        body.insert("position_intent".into(), json!("sell_to_close"));
+    }
     match &draft.kind {
         OrderKind::Market { size } => {
             body.insert("type".into(), json!("market"));

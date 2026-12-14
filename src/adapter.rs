@@ -418,6 +418,14 @@ pub trait Connection: Send + Sync {
         self.find_by_client_id(client_id, since_ms)
     }
 
+    /// The order that replaced `order`, for a broker whose edit ends the old order under a new id.
+    /// Used when the answer to an edit was lost: the runtime follows it, so the new order (which
+    /// may already have filled) is not missed. The default knows of none.
+    fn replacement_of(&self, order: &LiveOrder) -> Result<Option<OrderId>> {
+        let _ = order;
+        Ok(None)
+    }
+
     fn fee_summary(&self) -> Result<FeeSummary>;
 
     /// Starts the live account stream. Events arrive on the stream's own thread through `sink`;

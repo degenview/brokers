@@ -49,7 +49,26 @@ Keyless calls against the live service (2026-12-14), all with a made-up key:
 * The methods the gateway allows (`GET, OPTIONS, PUT, DELETE, POST, PATCH`) include the `PATCH`
   and `DELETE` this adapter uses for changing and cancelling an order.
 
-Nothing else is verified: no request with a real key was sent to Alpaca.
+A **paper account** with a real paper key (2026-12-14, US market closed; simulated money, orders
+placed far from the market and cancelled):
+
+* Connect, balances (`USD` cash), 14,477 active assets, one asset, the snapshot quote (a bid and an
+  ask of 0 after hours, read as no ask), the fee summary, the preview, a limit order placed, found
+  again by its client id, read by id, and cancelled (`DELETE` answers 204; the stream reports it)
+  all behave as this adapter reads them. The account stream connects, authenticates and pushes
+  order updates for a place and a cancel.
+* `PATCH` of an order in status `accepted` (what every order is after hours) answers 422, code
+  `42210000`, "cannot replace order in accepted status": the adapter offers an edit only for
+  `new` and `partially_filled`. A replace of a working order has **not** been run (the market was
+  closed).
+* **A sale only closes.** `position_intent: "sell_to_close"` on a sale with no position answers 422,
+  code `42210000`, "position intent mismatch, inferred: sell_to_open, specified: sell_to_close":
+  Alpaca enforces it, so every sale is sent with it and a position closed elsewhere cannot turn a
+  confirmed sale into a short. A sale without the field, on an account that holds an open buy of the
+  same stock, was refused 403 `40310000` "cannot open a short sell while a long buy order is open".
+  A sale that *does* close a position was not run (the account holds none).
+
+Nothing else is verified.
 
 ## What is implemented
 
@@ -136,7 +155,7 @@ Alpaca answers an error with an HTTP status and `{"code": 40410000, "message": "
 ## Limits, on purpose
 
 * **US stocks and ETFs only.** Crypto, options and OTC assets are not listed.
-* **Long only.** A sale is checked against the shares available; short selling is not offered.
+* **Long only.** A sale is checked against the shares available in the preview, and is sent as `position_intent: sell_to_close`, which Alpaca refuses if it would open a short. Making a sale larger is checked against the free shares too.
 * **No extended-hours orders**, no brackets or OCO/OTO, no trailing stops, no good-till-date.
 * **Prices below one dollar** are quoted by Alpaca in finer steps than a cent. The market's rules
   carry one tick, so a limit price on such a stock is held to a cent.

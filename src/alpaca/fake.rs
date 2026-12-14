@@ -103,6 +103,13 @@ pub struct State {
     pub order_bodies: Vec<Value>,
     /// Every `PATCH` body.
     pub patch_bodies: Vec<Value>,
+    /// Replace the order, then answer the change with this HTTP status: the answer is lost, the
+    /// change is not.
+    pub status_after_replace: Option<u16>,
+    /// The order made by a replace fills at once, so no list of open orders ever shows it.
+    pub fill_replacement: bool,
+    /// Orders (by id) that are sent in a form the adapter cannot read, as an odd row would be.
+    pub unreadable: Vec<String>,
 }
 
 impl Default for State {
@@ -125,6 +132,9 @@ impl Default for State {
             requests_seen: Vec::new(),
             order_bodies: Vec::new(),
             patch_bodies: Vec::new(),
+            status_after_replace: None,
+            fill_replacement: false,
+            unreadable: Vec::new(),
         }
     }
 }
@@ -148,6 +158,15 @@ fn is_open(status: &str) -> bool {
             | "pending_cancel"
             | "pending_replace"
     )
+}
+
+/// An order as listed: unreadable when the test says so (a number where Alpaca sends a string).
+fn listed(state: &State, order: &FakeOrder) -> Value {
+    let mut value = order_json(order);
+    if state.unreadable.contains(&order.id) {
+        value["filled_qty"] = json!(7);
+    }
+    value
 }
 
 fn order_json(order: &FakeOrder) -> Value {
@@ -403,7 +422,7 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
         ("GET", "/v2/orders:by_client_order_id") => {
             let wanted = query.get("client_order_id").cloned().unwrap_or_default();
             match state.orders.iter().find(|o| o.client_id == wanted) {
-                Some(order) => Reply::json(200, order_json(order).to_string()),
+                Some(order) => Reply::json(200, listed(state, order).to_string()),
                 None => refusal(404, 40_410_000, "order not found"),
             }
         }
@@ -519,8 +538,16 @@ fn single_order(state: &mut State, method: &str, id: &str, request: &RecordedReq
             };
             state.orders[index].status = "replaced".to_owned();
             state.orders[index].replaced_by = Some(new.id.clone());
+            let mut new = new;
+            if state.fill_replacement {
+                new.status = "filled".to_owned();
+                new.filled = new.qty.clone().unwrap_or_default();
+            }
             let reply = order_json(&new);
             state.orders.push(new);
+            if let Some(status) = state.status_after_replace.take() {
+                return refusal(status, 50_010_000, "internal server error");
+            }
             Reply::json(200, reply.to_string())
         }
         _ => Reply::json(404, "404 page not found"),
@@ -552,7 +579,11 @@ fn list_orders(state: &State, query: &HashMap<String, String>) -> Reply {
     if let Some(before) = query.get("before_order_id") {
         rows.retain(|o| o.id.as_str() < before.as_str());
     }
-    let page: Vec<Value> = rows.into_iter().take(limit).map(order_json).collect();
+    let page: Vec<Value> = rows
+        .into_iter()
+        .take(limit)
+        .map(|order| listed(state, order))
+        .collect();
     Reply::json(200, Value::Array(page).to_string())
 }
 

@@ -128,26 +128,19 @@ impl AlpacaConnection {
                 }
             }
             Side::Sell => {
-                if let (Some(size), Ok(positions)) = (draft.base_size(), self.positions()) {
-                    let available = positions
-                        .iter()
-                        .filter(|p| p.symbol.eq_ignore_ascii_case(draft.product.as_str()))
-                        .filter(|p| p.side.is_empty() || p.side == "long")
-                        .filter_map(|p| {
-                            opt_decimal(&p.qty_available).or_else(|| opt_decimal(&p.qty))
-                        })
-                        .sum::<Decimal>();
-                    if size > available {
-                        preview.problems.push(Problem {
-                            code: Some("INSUFFICIENT_SHARES".to_owned()),
-                            text: format!(
-                                "This account has {} {} available to sell, fewer than this order's {}. Selling short is not available here.",
-                                available.normalize(),
-                                draft.product,
-                                size.normalize()
-                            ),
-                        });
-                    }
+                if let (Some(size), Ok(available)) =
+                    (draft.base_size(), self.sellable(&draft.product))
+                    && size > available
+                {
+                    preview.problems.push(Problem {
+                        code: Some("INSUFFICIENT_SHARES".to_owned()),
+                        text: format!(
+                            "This account has {} {} available to sell, fewer than this order's {}. Selling short is not available here.",
+                            available.normalize(),
+                            draft.product,
+                            size.normalize()
+                        ),
+                    });
                 }
             }
         }
@@ -174,6 +167,18 @@ impl AlpacaConnection {
             );
         }
         Ok(preview)
+    }
+
+    /// The shares of `product` the account holds long and has not committed to other orders: what
+    /// a sale can close.
+    fn sellable(&self, product: &crate::model::types::ProductId) -> Result<Decimal> {
+        Ok(self
+            .positions()?
+            .iter()
+            .filter(|p| p.symbol.eq_ignore_ascii_case(product.as_str()))
+            .filter(|p| p.side.is_empty() || p.side == "long")
+            .filter_map(|p| opt_decimal(&p.qty_available).or_else(|| opt_decimal(&p.qty)))
+            .sum::<Decimal>())
     }
 
     pub(super) fn do_place(
@@ -288,6 +293,18 @@ impl AlpacaConnection {
         }
     }
 
+    /// The order that replaced `order`, as Alpaca names it on the old one.
+    pub(super) fn do_replacement_of(&self, order: &LiveOrder) -> Result<Option<OrderId>> {
+        let Some(path) = Self::order_path(&order.id) else {
+            return Ok(None);
+        };
+        let value = self.api.read(&path, &[("nested", "false")])?;
+        Ok(object_of::<OrderDto>(value)
+            .and_then(|dto| dto.replaced_by)
+            .filter(|id| mapping::is_order_id(id))
+            .map(OrderId::new))
+    }
+
     pub(super) fn do_order(&self, id: &OrderId) -> Result<LiveOrder> {
         let Some(path) = Self::order_path(id) else {
             return Err(BrokerError::new(
@@ -322,22 +339,38 @@ impl AlpacaConnection {
                 query.push(("before_order_id", last));
             }
             let rows = self.api.read("/v2/orders", &query)?;
+            // A page is as long as Alpaca sent it, not as many rows as could be read: one odd
+            // row must not end the list early.
+            let raw: &[Value] = rows.as_array().map_or(&[], Vec::as_slice);
+            let count = raw.len();
+            let before_next = raw
+                .last()
+                .and_then(|row| row.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let page: Vec<OrderDto> = rows_of(rows);
-            let count = page.len();
-            let before_next = page.last().map(|dto| dto.id.clone());
-            let known = orders.len();
             for order in page.iter().filter_map(order_from) {
                 if !orders.iter().any(|o| o.id == order.id) {
                     orders.push(order);
                 }
             }
-            let progressed = orders.len() > known || count > 0 && before.is_none();
-            if count < MAX_ORDER_PAGE as usize || !progressed {
+            if count < MAX_ORDER_PAGE as usize {
                 return Ok(orders);
             }
-            before = before_next.filter(|id| mapping::is_order_id(id));
+            // A full page that cannot be followed (no readable last id, or the same one again)
+            // would hide the rest: that is an error, never a shorter list.
+            let next = before_next
+                .filter(|id| mapping::is_order_id(id))
+                .filter(|id| before.as_deref() != Some(id.as_str()));
+            before = next;
             if before.is_none() {
-                return Ok(orders);
+                return Err(BrokerError::new(
+                    ErrorKind::Transient,
+                    format!(
+                        "{} sent a full page of open orders that cannot be followed to the next.",
+                        self.env.label
+                    ),
+                ));
             }
         }
         // Better no list than one that quietly leaves orders out.
@@ -361,10 +394,22 @@ impl AlpacaConnection {
             "/v2/orders:by_client_order_id",
             &[("client_order_id", client_id.as_str())],
         ) {
-            Ok(value) => Ok(object_of::<OrderDto>(value)
+            // Only Alpaca's own "not found" says the order is absent. An answer that is not this
+            // order (unreadable, or another client id) proves nothing: the order stays unconfirmed.
+            Ok(value) => object_of::<OrderDto>(value)
                 .as_ref()
                 .filter(|dto| dto.client_order_id.as_deref() == Some(client_id.as_str()))
-                .and_then(order_from)),
+                .and_then(order_from)
+                .map(Some)
+                .ok_or_else(|| {
+                    BrokerError::new(
+                        ErrorKind::Transient,
+                        format!(
+                            "{} answered, but not with this order. It is not treated as missing.",
+                            self.env.label
+                        ),
+                    )
+                }),
             Err(error) if order_is_absent(&error) => Ok(None),
             Err(error) => Err(error),
         }
@@ -527,10 +572,19 @@ impl AlpacaConnection {
     ) -> Result<EditPreview> {
         Self::check_editable(order, change)?;
         let spec = Connection::product(self, &order.product)?;
-        let problems = edit_issues(order, change, &spec)
+        let mut problems: Vec<_> = edit_issues(order, change, &spec)
             .into_iter()
             .map(|issue| issue_problem(&issue))
             .collect();
+        if let Some(new_size) = change.size
+            && let Err(error) = self.check_added_shares(order, new_size)
+            && error.kind == ErrorKind::Invalid
+        {
+            problems.push(Problem {
+                code: Some("INSUFFICIENT_SHARES".to_owned()),
+                text: error.to_string(),
+            });
+        }
         let (bid, ask) = match Connection::quote(self, &order.product) {
             Ok(quote) => (quote.bid, quote.ask),
             Err(_) => (None, None),
@@ -571,6 +625,26 @@ impl AlpacaConnection {
         })
     }
 
+    /// Refuses a sale made larger than the account's free shares can cover.
+    fn check_added_shares(&self, order: &LiveOrder, new_size: Decimal) -> Result<()> {
+        let Some(OrderSize::Base(current)) = order.size else {
+            return Ok(());
+        };
+        if order.side != Side::Sell || new_size <= current {
+            return Ok(());
+        }
+        let free = self.sellable(&order.product)?;
+        if new_size - current > free {
+            return Err(BrokerError::invalid(format!(
+                "This account has {} {} not committed to other orders, fewer than the {} this change adds. Selling short is not available here. Nothing was sent.",
+                free.normalize(),
+                order.product,
+                (new_size - current).normalize()
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn do_amend(&self, order: &LiveOrder, change: &OrderChange) -> Result<EditOutcome> {
         Self::check_editable(order, change)?;
         if let Some(reason) = self.block_reason() {
@@ -589,6 +663,9 @@ impl AlpacaConnection {
             return Err(BrokerError::invalid("This order has no size to change."));
         };
         let size = change.size.unwrap_or(current_size);
+        // A larger sale must still close a position: the shares it adds have to be free, or the
+        // extra would open a short.
+        self.check_added_shares(order, size)?;
         let price = change.price.or(order.limit_price);
         let stop = change.stop_price.or(order.stop_price);
         if size == current_size

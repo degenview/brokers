@@ -800,3 +800,227 @@ fn the_real_services_answers_to_a_made_up_key_are_authentication_errors() {
     };
     assert_eq!(error.kind, ErrorKind::Auth);
 }
+
+/// An answer that is not the order asked for proves nothing about it: only Alpaca's own "not
+/// found" lets the journal conclude the order was never placed.
+#[test]
+fn a_lookup_answered_with_something_unreadable_leaves_the_order_unconfirmed() {
+    let exchange = AlpacaExchange::start(false);
+    let connection = connect(&exchange);
+    let id = place(connection.as_ref(), &exchange.draft(), "lookup-1");
+    let client = ClientOrderId::new("lookup-1");
+    assert!(connection.find_by_client_id(&client, 0).unwrap().is_some());
+    rest(&exchange).with_state(|s| s.unreadable.push(id.as_str().to_owned()));
+    let error = connection.find_by_client_id(&client, 0).unwrap_err();
+    assert_ne!(error.kind, ErrorKind::NotFound);
+    // Alpaca's own answer for an order it does not have is still "absent".
+    assert_eq!(
+        connection
+            .find_by_client_id(&ClientOrderId::new("never-sent"), 0)
+            .unwrap(),
+        None
+    );
+}
+
+/// One row that cannot be read on a full page must not end the list: the next page is asked for
+/// from the page's own last row.
+#[test]
+fn one_unreadable_row_on_a_full_page_does_not_cut_the_open_orders_short() {
+    let exchange = AlpacaExchange::start(false);
+    let connection = connect(&exchange);
+    let template = place(connection.as_ref(), &exchange.draft(), "page-0");
+    let ids: Vec<String> = rest(&exchange).with_state(|state| {
+        let model = state.orders[0].clone();
+        for n in 1..=500 {
+            let mut order = model.clone();
+            order.id = format!("00000000-0000-4000-8000-{:012x}", n + 10_000);
+            order.client_id = format!("page-{n}");
+            state.orders.push(order);
+        }
+        state.orders.iter().map(|o| o.id.clone()).collect()
+    });
+    assert_eq!(ids.len(), 501);
+    // The last row of the first page (ids run newest first) cannot be read.
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.reverse();
+    rest(&exchange).with_state(|s| s.unreadable.push(sorted[499].clone()));
+    let open = connection.open_orders().unwrap();
+    assert_eq!(open.len(), 500, "501 orders, one unreadable");
+    assert!(open.iter().any(|o| o.id == template));
+}
+
+/// After an edit whose answer was lost, the new order is found from the old one.
+#[test]
+fn the_order_that_replaced_another_is_named_from_the_old_one() {
+    let exchange = AlpacaExchange::start(false);
+    let connection = connect(&exchange);
+    let id = place(
+        connection.as_ref(),
+        &limit(
+            MARKET,
+            Side::Buy,
+            "2",
+            "900.00",
+            TimeInForce::GoodTilCancelled,
+        ),
+        "replace-1",
+    );
+    rest(&exchange).set_order(id.as_str(), "OPEN", "0");
+    let order = connection.order(&id).unwrap();
+    assert_eq!(connection.replacement_of(&order).unwrap(), None);
+    let change = OrderChange {
+        price: Some(d("910.00")),
+        size: None,
+        stop_price: None,
+    };
+    let EditOutcome::ReplacedAtomically(new_id) = connection.amend(&order, &change).unwrap() else {
+        panic!("an atomic replace");
+    };
+    let old = connection.order(&id).unwrap();
+    assert!(old.was_replaced());
+    assert_eq!(connection.replacement_of(&old).unwrap(), Some(new_id));
+}
+
+/// A sale only closes a position, and a sale made larger must still be covered by free shares.
+#[test]
+fn a_sale_is_sent_as_closing_only_and_cannot_be_made_larger_than_the_free_shares() {
+    let exchange = AlpacaExchange::start(false);
+    let connection = connect(&exchange);
+    // The fake account holds 5 shares, 3 of them free.
+    let sell = limit(
+        MARKET,
+        Side::Sell,
+        "2",
+        "950.00",
+        TimeInForce::GoodTilCancelled,
+    );
+    let id = place(connection.as_ref(), &sell, "sale-1");
+    let buy = limit(
+        MARKET,
+        Side::Buy,
+        "1",
+        "900.00",
+        TimeInForce::GoodTilCancelled,
+    );
+    place(connection.as_ref(), &buy, "buy-1");
+    let bodies = rest(&exchange).with_state(|s| s.order_bodies.clone());
+    assert_eq!(bodies[0]["position_intent"], "sell_to_close");
+    assert!(
+        bodies[1].get("position_intent").is_none(),
+        "a purchase says nothing"
+    );
+    rest(&exchange).set_order(id.as_str(), "OPEN", "0");
+    let order = connection.order(&id).unwrap();
+    // 2 -> 5 adds 3, which the 3 free shares cover; 2 -> 6 adds 4, which they do not.
+    let too_big = OrderChange {
+        price: None,
+        size: Some(d("6")),
+        stop_price: None,
+    };
+    let error = connection.amend(&order, &too_big).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert!(error.to_string().contains("short"), "{error}");
+    let preview = connection.preview_edit(&order, &too_big).unwrap();
+    assert!(!preview.is_acceptable());
+    assert_eq!(rest(&exchange).with_state(|s| s.patch_bodies.len()), 0);
+    let covered = OrderChange {
+        price: None,
+        size: Some(d("5")),
+        stop_price: None,
+    };
+    assert!(
+        connection
+            .preview_edit(&order, &covered)
+            .unwrap()
+            .is_acceptable()
+    );
+}
+
+/// The answer to an edit is lost but Alpaca made it: the old order is read, ends as replaced, and
+/// the runtime goes on to the order that replaced it, which it would otherwise never have loaded.
+#[test]
+fn a_lost_answer_to_an_edit_still_brings_in_the_order_that_replaced_it() {
+    use crate::adapter::Env;
+    use crate::model::orders::EditPreview;
+    use crate::model::pending::MemoryJournal;
+    use crate::runtime::{BrokerRuntime, NoticeSink, RuntimeConfig, Waker};
+
+    struct Quiet;
+    impl Waker for Quiet {
+        fn wake(&self) {}
+    }
+    impl NoticeSink for Quiet {
+        fn notice(&self, _: crate::model::reducer::Notice) {}
+    }
+    fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if ready() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    let exchange = AlpacaExchange::start(false);
+    let env: Env = exchange.env(Arc::new(SystemClock));
+    let config = RuntimeConfig::new(
+        env,
+        Arc::new(MemoryJournal::new()),
+        Arc::new(Quiet),
+        Arc::new(Quiet),
+    )
+    .fast();
+    let runtime = BrokerRuntime::start(exchange.broker(), exchange.credentials(), config);
+    wait_until("the runtime to go live", || runtime.snapshot().is_live());
+    let account = runtime.snapshot().account.clone().expect("an account").id;
+    let placed = runtime
+        .submit(
+            limit(
+                MARKET,
+                Side::Buy,
+                "2",
+                "900.00",
+                TimeInForce::GoodTilCancelled,
+            ),
+            account.clone(),
+        )
+        .wait()
+        .expect("placed");
+    wait_until("the order to be open", || {
+        runtime
+            .snapshot()
+            .orders
+            .iter()
+            .any(|v| v.order.id == placed.order_id && v.order.status == OrderStatus::Open)
+    });
+    let change = OrderChange {
+        price: Some(d("910.00")),
+        size: None,
+        stop_price: None,
+    };
+    let preview: EditPreview = runtime
+        .preview_edit(placed.order_id.clone(), change)
+        .wait()
+        .expect("previewed");
+    rest(&exchange).with_state(|s| {
+        s.status_after_replace = Some(500);
+        s.fill_replacement = true;
+    });
+    let base = preview.base.expect("the order it was worked out for");
+    let error = runtime
+        .amend(placed.order_id.clone(), change, base)
+        .wait()
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::OutcomeUnknown);
+    wait_until("the replacing order to be loaded", || {
+        runtime.snapshot().orders.iter().any(|v| {
+            v.order.id != placed.order_id
+                && v.order.limit_price == Some(d("910.00"))
+                && v.order.status == OrderStatus::Filled
+        })
+    });
+    runtime.stop();
+}

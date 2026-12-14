@@ -1040,11 +1040,30 @@ impl Worker {
     }
 
     fn fetch_order(&mut self, id: &OrderId) {
+        self.fetch_order_following(id, 0);
+    }
+
+    /// Reads an order; if it ended by being replaced under a new id, reads that one too (a lost
+    /// answer to an edit leaves the new order unknown, and it may already have filled).
+    fn fetch_order_following(&mut self, id: &OrderId, depth: u8) {
         let Some(connection) = self.connection.clone() else {
             return;
         };
         match connection.order(id) {
-            Ok(order) => self.apply_order(order, Source::Refetch),
+            Ok(order) => {
+                let replaced = order.was_replaced();
+                self.apply_order(order.clone(), Source::Refetch);
+                if replaced
+                    && depth < 4
+                    && let Ok(Some(next)) = connection.replacement_of(&order)
+                    && self
+                        .book
+                        .get(&next)
+                        .is_none_or(|known| !known.status.is_terminal())
+                {
+                    self.fetch_order_following(&next, depth + 1);
+                }
+            }
             // A lookup that finds nothing is not a failure to report: the order is not visible
             // yet, or the broker keeps no such record. The next read of the order list says.
             Err(error) if error.kind == ErrorKind::NotFound => {}

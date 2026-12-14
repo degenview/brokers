@@ -175,6 +175,8 @@ pub struct OrderDto {
     #[serde(rename = "type")]
     pub kind: String,
     pub order_class: Option<String>,
+    /// The order that replaced this one (its status is then `replaced`).
+    pub replaced_by: Option<String>,
     pub status: String,
     pub time_in_force: String,
     pub qty: Option<String>,
