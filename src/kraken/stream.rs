@@ -630,6 +630,59 @@ mod tests {
         assert_eq!(order.created_ms, Some(1_797_156_000_250));
     }
 
+    /// The three messages Kraken's `executions` page shows for one order, with its figures
+    /// (rebuilt from the page's field lists: the page was read as text, not downloaded as JSON).
+    /// Notable in them: `pending_new` carries no `cl_ord_id` and no `cum_qty`; `new` carries almost
+    /// nothing; and the trade says `partially_filled` although `cum_qty` equals `order_qty`.
+    #[test]
+    fn the_documented_sequence_of_one_sell_order_is_followed() {
+        let mut book = ExecutionBook::default();
+        let pending = json!({"order_id": "OK4GJX-KSTLS-7DZZO5", "order_userref": 3,
+            "symbol": "BTC/USD", "order_qty": 0.005, "cum_cost": 0.0, "time_in_force": "GTC",
+            "exec_type": "pending_new", "side": "sell", "order_type": "limit",
+            "limit_price_type": "static", "limit_price": 26500.0, "stop_price": 0.0,
+            "order_status": "pending_new", "fee_usd_equiv": 0.0, "fee_ccy_pref": "fciq",
+            "timestamp": "2023-09-22T10:33:05.709950Z"});
+        let (found, _) = orders(&mut book, "update", json!([pending]));
+        assert_eq!(
+            found.len(),
+            1,
+            "an order Kraken has accepted for checking is shown"
+        );
+        assert_eq!(found[0].status, OrderStatus::Pending);
+        assert_eq!(found[0].size, Some(OrderSize::Base(d("0.005"))));
+        assert_eq!(found[0].limit_price, Some(d("26500")));
+
+        let live = json!({"timestamp": "2023-09-22T10:33:05.709993Z", "order_status": "new",
+            "exec_type": "new", "order_userref": 3, "order_id": "OK4GJX-KSTLS-7DZZO5"});
+        let (found, _) = orders(&mut book, "update", json!([live]));
+        assert_eq!(found[0].status, OrderStatus::Open);
+        assert_eq!(
+            found[0].limit_price,
+            Some(d("26500")),
+            "what `new` omits is kept"
+        );
+        assert_eq!(found[0].product.as_str(), "BTC/USD");
+
+        let trade = json!({"order_id": "OK4GJX-KSTLS-7DZZO5", "order_userref": 3,
+            "exec_id": "TGBB7L-HT5LX-J3BZ4A", "exec_type": "trade", "trade_id": 62887576,
+            "symbol": "BTC/USD", "side": "sell", "last_qty": 0.005, "last_price": 26599.9,
+            "liquidity_ind": "t", "cost": 132.9995, "order_type": "limit",
+            "order_status": "partially_filled", "cum_qty": 0.005, "cum_cost": 132.9995,
+            "avg_price": 26599.9, "fee_usd_equiv": 0.3458,
+            "fees": [{"asset": "USD", "qty": 0.3458}],
+            "timestamp": "2023-09-22T10:33:05.723120Z"});
+        let (found, _) = orders(&mut book, "update", json!([trade]));
+        assert_eq!(found[0].filled_size, d("0.005"));
+        assert_eq!(found[0].average_price, Some(d("26599.9")));
+        assert_eq!(found[0].fees, d("0.3458"));
+        assert_eq!(
+            found[0].status,
+            OrderStatus::Open,
+            "not finished until Kraken says `filled`, whatever the quantity"
+        );
+    }
+
     #[test]
     fn a_partial_update_is_merged_into_what_is_known_of_the_order() {
         let mut book = ExecutionBook::default();

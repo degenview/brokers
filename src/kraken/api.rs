@@ -304,6 +304,77 @@ mod tests {
         classify(code, intent, 1_000_000).kind
     }
 
+    /// Every error string on Kraken's "Spot REST errors" page (checked 2026-12-14), as a sent
+    /// order meets it and as a read meets it. What matters most: only the strings that say the
+    /// request was refused *before* it was carried out may be a `Rejected`; a timeout
+    /// (`EService:Deadline elapsed`), an outage or an internal error on a write is `OutcomeUnknown`,
+    /// because the page itself says the order may have been placed.
+    #[test]
+    fn every_documented_error_is_read_the_safe_way() {
+        use ErrorKind::{Auth, Invalid, OutcomeUnknown, Permission, Rejected, Transient};
+        let limited = |code: &str, write: bool| {
+            assert!(
+                matches!(kind(code, write), ErrorKind::RateLimited { .. }),
+                "{code} (write: {write})"
+            );
+        };
+        // (code, as a write, as a read)
+        let table = [
+            ("EAPI:Invalid key", Auth, Auth),
+            ("EAPI:Invalid signature", Auth, Auth),
+            ("EAPI:Invalid nonce", Rejected, Transient),
+            ("EGeneral:Permission denied", Permission, Permission),
+            ("EAccount:Invalid permissions", Permission, Permission),
+            ("EAuth:Account temporary disabled", Auth, Auth),
+            ("EAuth:Account unconfirmed", Auth, Auth),
+            ("EOrder:Insufficient funds", Rejected, Invalid),
+            ("EOrder:Order minimum not met", Rejected, Invalid),
+            ("EOrder:Cost minimum not met", Rejected, Invalid),
+            ("EOrder:Tick size check failed", Rejected, Invalid),
+            ("EOrder:Invalid price", Rejected, Invalid),
+            ("EOrder:Orders limit exceeded", Rejected, Invalid),
+            ("EOrder:Scheduled orders limit exceeded", Rejected, Invalid),
+            ("EOrder:Positions limit exceeded", Rejected, Invalid),
+            ("EOrder:Reduce only:Non-PC", Rejected, Invalid),
+            ("EOrder:Margin allowance exceeded", Rejected, Invalid),
+            ("EOrder:Insufficient margin", Rejected, Invalid),
+            ("EService:Market in cancel_only mode", Rejected, Rejected),
+            ("EService:Market in post_only mode", Rejected, Rejected),
+            ("EGeneral:Invalid arguments", Rejected, Invalid),
+            (
+                "EGeneral:Invalid arguments:Index unavailable",
+                Rejected,
+                Invalid,
+            ),
+            ("ETrade:Invalid request", Rejected, Invalid),
+            // Not known to have been refused: the order may exist.
+            ("EService:Unavailable", OutcomeUnknown, Transient),
+            ("EService:Deadline elapsed", OutcomeUnknown, Transient),
+            ("EService:Busy", OutcomeUnknown, Transient),
+            ("EGeneral:Internal error", OutcomeUnknown, Transient),
+            ("EGeneral:Internal error:5", OutcomeUnknown, Transient),
+            ("EFunding:Max fee exceeded", OutcomeUnknown, Invalid),
+            ("EBM:limit exceeded:CAL", OutcomeUnknown, Invalid),
+            ("ESomething:Never seen before", OutcomeUnknown, Invalid),
+        ];
+        for (code, write, read) in table {
+            assert_eq!(kind(code, true), write, "{code} as a write");
+            assert_eq!(kind(code, false), read, "{code} as a read");
+        }
+        for code in [
+            "EAPI:Rate limit exceeded",
+            "EOrder:Rate limit exceeded",
+            "EOrder:Domain rate limit exceeded",
+            "EAuth:Rate limit exceeded",
+            "EAuth:Too many requests",
+            "EGeneral:Temporary lockout",
+            "EService:Throttled:1000030",
+        ] {
+            limited(code, true);
+            limited(code, false);
+        }
+    }
+
     #[test]
     fn credentials_permissions_and_limits_are_told_apart() {
         for code in [

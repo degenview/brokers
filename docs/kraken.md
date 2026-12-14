@@ -36,6 +36,17 @@ published:
     the stream ends that connection and the next one gets a new token. Both messages are tests.
   * On the public v2 socket the heartbeat arrived every second, starting about half a second after
     the first subscription was acknowledged.
+* **Every error string on Kraken's error page** (about forty, listed in `api.rs`'s test) is
+  classified; the page names only `EService:Deadline elapsed` as an error after which the order may
+  have been placed, and the adapter treats every service fault, internal error and unknown string
+  on a write the same way (`OutcomeUnknown`).
+* **Signatures against a second implementation.** Five more signatures made with Python's standard
+  `hmac`, `hashlib` and `base64` (percent-encoded values, a pair with `/`, a UUID, a 17-digit
+  nonce) match `signer.rs`. The Python was first checked against Kraken's documented example.
+* **The documented order sequence.** The three messages of the `executions` page for one order
+  (`pending_new`, `new`, `trade`) are followed to the right state, including a trade that says
+  `partially_filled` with the whole quantity filled. They were rebuilt from the page's field
+  lists, not downloaded as JSON.
 * **Kraken's own examples.** `published_examples_tests.rs` reads the example answer of every private
   endpoint the adapter uses (key info, extended balance, open, closed and queried orders, trades,
   fee volume, token, new order) from `testdata/published_examples.json`, copied from the OpenAPI
@@ -220,8 +231,15 @@ was being done (`Intent::Read`, `Validate`, `Write`):
   or its alternative (`XBTUSD`), and that `fee` and `maker_fee` are percentages.
 * **Held funds.** That `hold_trade` in `BalanceEx` is what open orders reserve, so that subtracting it
   gives what can be spent.
-* **Rate-limit gap.** One second between requests (15 or 20 points per key, 1 or 2 points a call,
-  draining 0.33 to 1 a second) is a guess at what keeps a sync under the counter.
+* **Rate-limit gap.** One second between requests is chosen from the counter Kraken documents (15
+  points for a Starter key and 20 for the others, 1 point a call and 2 for ledger and trade
+  history, draining 0.33, 0.5 and 1 a second; `AddOrder` and `CancelOrder` use the trading-engine
+  limiter instead). A sync is about five calls and costs about four points, so a burst is far
+  below the maximum, and a sync a minute drains well within a Starter key's 0.33 a second. What
+  this does not prevent is a loop of syncs (a stream that keeps dropping): back to back they cost
+  about 0.7 points a second, more than a Starter key drains, so after about forty seconds Kraken
+  would answer `EAPI:Rate limit exceeded`, which is read as a rate limit (the runtime waits) and
+  not as a failure. There is no counter model in the adapter.
 * **Rejection before processing.** That `EAPI:Invalid nonce` means the order was not looked at. If
   Kraken can also answer it for an order it did process, that order would be reported as rejected.
 * **Unsupported listings.** That a pair with `aclass_base` other than currency, or a venue other
@@ -249,8 +267,9 @@ then a small post-only limit far from the market, then its amend and cancel, wit
   for a new token for every connection and never reuses one.
 * How long may an authenticated connection be silent before Kraken closes it, and is the
   `heartbeat` sent on the `executions` channel at all?
-* What does each call cost against the counter, and what are the maximums of each key tier? The
-  one-second gap is a guess.
+* The counter's cost per endpoint is documented only as a rule (ledger and trade history 2, the
+  rest 1); `ClosedOrders` is not named, and the one-second gap treats it as costing 2. How long a
+  rate-limited key must wait is documented as "a few seconds, or longer if calls continue".
 * What does Kraken answer to a reused `cl_ord_id`: a refusal, a new order after the first is
   finished, or the existing order? The adapter looks first in every case.
 * Which US states and countries may use which markets, and how is a restriction reported?

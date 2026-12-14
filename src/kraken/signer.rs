@@ -227,6 +227,51 @@ mod tests {
         );
     }
 
+    /// Signatures made by a second, independent implementation (Python's `hmac`, `hashlib` and
+    /// `base64`, written from the guide's sentence and checked against the documented example
+    /// first), for bodies of the shapes this adapter sends: percent-encoded values, a `/` in a
+    /// pair, a UUID, a nonce of 17 digits. The nonce is read from the body, as Kraken reads it.
+    #[test]
+    fn signatures_agree_with_an_independent_implementation() {
+        let cases = [
+            (
+                "/0/private/Balance",
+                "nonce=1797239120123",
+                "A3gRvyXSShkVRjV4wKd/SKEK6cK/BuX0JS1dRtEXWaHYruMQNgx+lcIvXkRLTqULwMk+iT2a4cEj/NEQR47NbQ==",
+            ),
+            (
+                "/0/private/OpenOrders",
+                "nonce=1797239121000&cl_ord_id=a%2Bb%20c%26d%3De",
+                "3PxmTFuXP5OMeegGHunknqnAxi+4mBXZA9p9psNqb7PjUw8j1mi4kN/FrybXAahL3BspTBdxHKqYbjDaqa+iTQ==",
+            ),
+            (
+                "/0/private/AddOrder",
+                "nonce=1797239122001&pair=BTC%2FUSD&type=sell&ordertype=limit&price=46858.1&volume=0.00006&cl_ord_id=0f8d3b2a-7c1e-4d6f-9a52-3b1c2d4e5f60&validate=true",
+                "1XKhAYAnF9zmqkl0BT4b9EpfqCNvrkZ75XoFYne7a+LDGDkE87VgGcLBcuUoAvBLyqSScp0ijzqxl58BN5d9Yw==",
+            ),
+            (
+                "/0/private/AmendOrder",
+                "nonce=1797239123999&txid=OQCLML-BW3P3-BUCMWZ&limit_price=30010.5&order_qty=1.25",
+                "a2Xo/5h9WPc8nHcQgVBsaFqIbvFHdlU3ZJHIWkogXrUBSdfQMc9mBANOuRFH3iEBNn2oywXhJToFOCYs27nktw==",
+            ),
+            (
+                "/0/private/GetWebSocketsToken",
+                "nonce=18446744073709551",
+                "X7n41GVS2Voh/lVkZ/mSPXF9e94uiCWhRq0r3wuHYjiK0leNoVllAuDMpkATd0VBUfZf30VGigfZZmOrnGpfKA==",
+            ),
+        ];
+        let signer = signer();
+        for (path, body, expected) in cases {
+            let nonce: u64 = body
+                .split('&')
+                .next()
+                .and_then(|first| first.strip_prefix("nonce="))
+                .and_then(|digits| digits.parse().ok())
+                .expect("a body starts with its nonce");
+            assert_eq!(signer.sign(path, nonce, body), expected, "{path}");
+        }
+    }
+
     #[test]
     fn a_form_is_signed_over_exactly_the_body_that_is_sent() {
         let signer = signer();
