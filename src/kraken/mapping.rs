@@ -811,6 +811,29 @@ mod tests {
         assert!(odd.restrictions.offline);
     }
 
+    /// The `XXBTZUSD` entry copied from the real `GET /0/public/AssetPairs` on 2026-12-14. The whole
+    /// answer (1438 pairs) was decoded then with none refused and 1421 offered. Note `fees` is an
+    /// empty list there, not a schedule: the rates come from `TradeVolume`.
+    #[test]
+    fn a_real_asset_pair_is_read_with_its_legacy_names() {
+        let real = |body: serde_json::Value| serde_json::from_value::<AssetPairDto>(body).unwrap();
+        let btc = real(json!({
+            "altname": "XBTUSD", "wsname": "XBT/USD", "aclass_base": "currency", "base": "XXBT",
+            "aclass_quote": "currency", "quote": "ZUSD", "lot": "unit", "cost_decimals": 5,
+            "pair_decimals": 1, "lot_decimals": 8, "lot_multiplier": 1,
+            "leverage_buy": [2, 3, 4, 5, 6, 7, 8, 9, 10], "leverage_sell": [2, 3, 4, 5, 6, 7, 8, 9, 10],
+            "fees": [], "fees_maker": [], "fee_volume_currency": "ZUSD", "margin_call": 80,
+            "margin_stop": 40, "ordermin": "0.00006", "costmin": "0.5", "tick_size": "0.1",
+            "status": "online", "execution_venue": "international",
+            "long_position_limit": 350, "short_position_limit": 250
+        }));
+        let (spec, names) = spec_from("XXBTZUSD", &btc, 0).unwrap();
+        assert_eq!(spec.id.as_str(), "BTC/USD");
+        assert_eq!(spec.price_increment, d("0.1"));
+        assert_eq!(spec.base_min, d("0.00006"));
+        assert_eq!(names.altname, "XBTUSD");
+    }
+
     #[test]
     fn a_market_with_a_missing_rule_or_another_class_is_not_offered() {
         let full = json!({

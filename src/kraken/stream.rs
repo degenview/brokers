@@ -789,6 +789,29 @@ mod tests {
         assert!(sink.0.lock().unwrap().is_empty());
     }
 
+    /// Messages captured from the real `wss://ws-auth.kraken.com/v2` on 2026-12-14, subscribing
+    /// to `executions` with a token that was not valid. The status message arrives first, with the
+    /// scheduled maintenance windows; the refusal names the session.
+    #[test]
+    fn what_the_real_service_sent_to_a_bad_token_is_read_as_a_refusal() {
+        let sink = Collect::default();
+        let mut book = ExecutionBook::default();
+        let status: Value = serde_json::from_str(&quote_numbers(
+            r#"{"channel":"status","type":"update","data":[{"version":"2.0.10","system":"online","api_version":"v2","connection_id":8224903012735564214,"upcoming_maintenance":[{"affected_services":["spot_trading","spot_fix","spot_rest","spot_ws"],"cancel_before_utc":"2026-12-14T09:55:00.000000Z","event_id":84,"expected_end_utc":"2026-12-14T11:00:00.000000Z","expected_start_utc":"2026-12-14T10:00:00.000000Z"}]}]}"#,
+        ))
+        .unwrap();
+        assert_eq!(handle(&status, &mut book, &sink), Handled::Done);
+        let refusal: Value = serde_json::from_str(&quote_numbers(
+            r#"{"channel":"executions","error":"ESession:Invalid session","method":"subscribe","status":"error","success":false,"time_in":"2026-12-14T09:07:13.153948Z","time_out":"2026-12-14T09:07:13.154646Z"}"#,
+        ))
+        .unwrap();
+        let Handled::Failed(reason) = handle(&refusal, &mut book, &sink) else {
+            panic!("the real refusal must end this connection so the next one gets a new token");
+        };
+        assert!(reason.contains("ESession:Invalid session"), "{reason}");
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn the_subscription_carries_the_token_and_asks_for_open_orders_only() {
         let message: Value = serde_json::from_str(&subscribe_message("tok", 3)).unwrap();

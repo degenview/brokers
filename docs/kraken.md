@@ -7,16 +7,35 @@ Futures (other hosts, other signing), not margin, Earn / staking, tokenized stoc
 published test vector), the Spot REST OpenAPI document and the WebSocket v2 documentation. Kraken
 moves these pages; re-check before relying on a detail.
 
-**Nothing here was run against the live service.** The fake exchange in `src/kraken/fake.rs` is
-*constructed, not observed*: it is written from the documentation and answers the way the
-documentation says Kraken does. Everything under "Inferred" is untested against Kraken, and the
-conformance suite passing proves that this adapter and that fake agree, not that either agrees with
-Kraken.
+**Nothing that needs an API key was run against the live service.** The fake exchange in
+`src/kraken/fake.rs` is *constructed, not observed*: it is written from the documentation and
+answers the way the documentation says Kraken does. Everything under "Inferred" is untested against
+Kraken, and the conformance suite passing proves that this adapter and that fake agree, not that
+either agrees with Kraken. Only keyless calls were sent to the real service (2026-12-14, listed
+under "Verified").
 
 ## Verified
 
-Only two things were checked against something Kraken published:
+Keyless calls were checked against the live service, and two things against what Kraken
+published:
 
+* **Keyless live checks (2026-12-14).**
+  * `GET /0/public/AssetPairs` (1438 pairs): every entry decodes, 1421 are offered as markets, the
+    rest are other classes or venues. `XXBTZUSD` reads as `BTC/USD` with a 0.1 tick and `XDGUSD` as
+    `DOGE/USD`. `fees` is an empty list there, so fees cannot come from this call.
+  * `GET /0/public/Time` answers whole seconds; `GET /0/public/Ticker` and the public v2 `ticker`
+    channel answer with the field names the adapter assumes, numbers as JSON floats.
+  * A private call with a made-up key answers `{"error":["EAPI:Invalid key"]}` with HTTP 200, for a
+    form body and for a JSON body alike, so the answer to a bad key does not depend on the body
+    encoding. (Whether a *valid* key is accepted with a form body is still unverified.)
+  * `Broker::connect` with a made-up key and secret against the real service returns an
+    authentication error that contains neither.
+  * `wss://ws-auth.kraken.com/v2` sends a `status` message first (with `upcoming_maintenance`
+    windows), then answers a subscription with an invalid token with
+    `{"channel":"executions","error":"ESession:Invalid session","method":"subscribe","status":"error","success":false}`;
+    the stream ends that connection and the next one gets a new token. Both messages are tests.
+  * On the public v2 socket the heartbeat arrived every second, starting about half a second after
+    the first subscription was acknowledged.
 * **The signature.** `signer.rs` reproduces the example in Kraken's authentication guide
   (private key `kQH5HW/...Xg==`, nonce `1616492376594`, the `AddOrder` form body, expected
   `API-Sign` `4/dpxb3i...LUQ==`) byte for byte. It is a test.
@@ -25,7 +44,7 @@ Only two things were checked against something Kraken published:
   `GetApiKeyInfo`, `GetWebSocketsToken`, `TradeVolume`, `AssetPairs`, `Ticker`, `Time`, and the
   `executions` channel), taken from the OpenAPI document and the WebSocket documentation.
 
-Nothing else is verified: not one request was sent to Kraken.
+Nothing else is verified: no request with a real key was sent to Kraken.
 
 ## Authentication
 
