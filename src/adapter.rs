@@ -84,6 +84,9 @@ pub struct Descriptor {
     /// Whether orders sent here move real money. `false` for a test environment (a sandbox), so
     /// the interface does not call it live.
     pub real_money: bool,
+    /// Whether this adapter is new and has not yet been checked against the exchange with a real
+    /// key, so the interface can say so next to its name. `false` once it has been.
+    pub experimental: bool,
     /// The smallest gap between two requests to this broker's private endpoints.
     pub min_request_gap_ms: u64,
 }
@@ -444,6 +447,7 @@ mod tests {
             market_source: "test",
             account_model: AccountModel::Flat,
             real_money: true,
+            experimental: false,
             min_request_gap_ms: 100,
         }
     }

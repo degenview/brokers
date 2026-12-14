@@ -1,23 +1,25 @@
 [package]
 name = "degenview-brokers"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
-description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade and Binance spot."
+description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot and Kraken spot."
 license = "GPL-3.0-only"
 repository = "https://github.com/degenview/brokers"
 readme = "README.md"
-keywords = ["trading", "broker", "coinbase", "binance", "degenview"]
+keywords = ["trading", "broker", "coinbase", "binance", "kraken", "degenview"]
 categories = ["api-bindings", "finance"]
 # Only what a consumer needs: no CI, no agent notes.
 include = ["/src", "/docs", "/README.md", "/LICENSE", "/Cargo.toml"]
 
 [features]
-default = ["coinbase", "binance"]
+default = ["coinbase", "binance", "kraken"]
 # The Coinbase Advanced Trade adapter (spot).
 coinbase = []
 # The Binance spot adapter (api.binance.com, HMAC keys).
 binance = []
+# The Kraken spot adapter (api.kraken.com, API key and private key).
+kraken = []
 # A loopback mock exchange and the shared conformance scenarios, for this crate's tests and for
 # the application's. Never enable it in a shipped build.
 testing = []

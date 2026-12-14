@@ -49,6 +49,7 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
     market_source: "binance",
     account_model: AccountModel::Flat,
     real_money: true,
+    experimental: false,
     // The limit is 6000 request weight a minute (100 a second) and the heaviest reads weigh 20-80.
     min_request_gap_ms: 200,
 };

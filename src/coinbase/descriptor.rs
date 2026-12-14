@@ -49,6 +49,7 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
     account_model: AccountModel::Portfolios,
     // Coinbase's private-endpoint limits are not documented; stay well under any plausible one.
     real_money: true,
+    experimental: false,
     min_request_gap_ms: 120,
 };
 
@@ -74,6 +75,7 @@ pub static SANDBOX_DESCRIPTOR: Descriptor = Descriptor {
     market_source: "coinbase",
     account_model: AccountModel::Portfolios,
     real_money: false,
+    experimental: false,
     min_request_gap_ms: 120,
 };
 
