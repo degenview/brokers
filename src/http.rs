@@ -376,11 +376,18 @@ impl HttpClient {
         // Sign after the wait: a token's two minutes should not be spent queueing.
         self.limiter.wait();
         let own_query = query_string(query);
+        // The JSON text is made once: a signer that signs the body signs these bytes, and these
+        // bytes are what is sent.
+        let json_text = match payload {
+            Payload::Json(body) => body.to_string(),
+            _ => String::new(),
+        };
         let parts = RequestParts {
             method,
             host: &self.authority,
             path,
             query: own_query.trim_start_matches('?'),
+            body: &json_text,
         };
         // A form body is signed as a whole: the signer may add to it (a nonce), and what it returns
         // is exactly what is sent.
@@ -391,6 +398,13 @@ impl HttpClient {
             }
             _ => (self.signer.headers(&parts)?, None),
         };
+        // A signature is made for this request alone, so the scrubber cannot have been told it:
+        // it learns it here, before anything can echo it into an error.
+        for (name, value) in &headers {
+            if name.to_ascii_lowercase().contains("sign") {
+                self.scrubber.learn(value);
+            }
+        }
         let suffix = self.signer.query_suffix(&parts)?;
         let full_query = match (own_query.is_empty(), suffix.is_empty()) {
             (_, true) => own_query,
@@ -430,9 +444,9 @@ impl HttpClient {
                     (_, Some(form)) => request
                         .header("Content-Type", "application/x-www-form-urlencoded")
                         .send(form.as_bytes()),
-                    (Payload::Json(body), None) => request
+                    (Payload::Json(_), None) => request
                         .header("Content-Type", "application/json")
-                        .send(body.to_string().as_bytes()),
+                        .send(json_text.as_bytes()),
                     _ => request.send_empty(),
                 }
             }

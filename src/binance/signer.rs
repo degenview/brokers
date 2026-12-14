@@ -144,6 +144,7 @@ mod tests {
             host: "api.binance.com",
             path: "/api/v3/order",
             query: "symbol=BTCUSDT&side=BUY",
+            body: "",
         };
         let suffix = signer.query_suffix(&parts).unwrap();
         let (unsigned, signature) = suffix.split_once("&signature=").unwrap();
@@ -169,6 +170,7 @@ mod tests {
                 host: "api.binance.com",
                 path,
                 query: "symbol=BTCUSDT",
+                body: "",
             };
             assert!(signer.headers(&parts).unwrap().is_empty());
             assert!(signer.query_suffix(&parts).unwrap().is_empty());
@@ -178,6 +180,7 @@ mod tests {
             host: "api.binance.com",
             path: "/api/v3/account",
             query: "",
+            body: "",
         };
         assert_eq!(
             signer.headers(&private).unwrap(),

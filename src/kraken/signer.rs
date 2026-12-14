@@ -284,6 +284,7 @@ mod tests {
             host: "api.kraken.com",
             path: "/0/private/AddOrder",
             query: "",
+            body: "",
         };
         let signed = signer.sign_form(&parts, "pair=XBTUSD&type=buy").unwrap();
         let (nonce_part, rest) = signed.body.split_once('&').unwrap();
@@ -316,6 +317,7 @@ mod tests {
             host: "api.kraken.com",
             path: "/0/public/Time",
             query: "",
+            body: "",
         };
         assert!(signer().headers(&parts).unwrap().is_empty());
         let signed = signer().sign_form(&parts, "a=1").unwrap();
@@ -390,6 +392,7 @@ mod tests {
             host: "h",
             path: "/0/private/Balance",
             query: "",
+            body: "",
         };
         let signed = signer.sign_form(&parts, "").unwrap();
         let signature = signed.headers[1].1.clone();
