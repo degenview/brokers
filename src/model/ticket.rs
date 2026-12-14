@@ -30,6 +30,8 @@ pub enum TicketTif {
     /// Until the end of the session (a stock order).
     Day,
     GoodTilCancelled,
+    /// Fills what it can at once and cancels the rest.
+    ImmediateOrCancel,
     FillOrKill,
 }
 
@@ -202,6 +204,7 @@ impl TicketDraft {
                     tif: match self.tif {
                         TicketTif::Day => TimeInForce::Day,
                         TicketTif::GoodTilCancelled => TimeInForce::GoodTilCancelled,
+                        TicketTif::ImmediateOrCancel => TimeInForce::ImmediateOrCancel,
                         TicketTif::FillOrKill => TimeInForce::FillOrKill,
                     },
                     post_only: self.post_only,
@@ -489,6 +492,30 @@ mod tests {
             panic!("a limit order");
         };
         assert_eq!(tif, TimeInForce::Day);
+    }
+
+    #[test]
+    fn an_immediate_or_cancel_order_is_built_as_one_and_not_as_good_til_cancelled() {
+        let (spec, quote, balances) = (spec(), quote(), balances());
+        let mut caps = caps();
+        caps.tif.push(TifKind::ImmediateOrCancel);
+        let ctx = TicketContext {
+            spec: &spec,
+            caps: &caps,
+            quote: Some(&quote),
+            balances: &balances,
+            fees: None,
+            now_ms: NOW,
+        };
+        let ioc = TicketDraft {
+            tif: TicketTif::ImmediateOrCancel,
+            ..limit("0.001", "90000.00")
+        };
+        let built = ioc.build(&ctx).unwrap();
+        let OrderKind::Limit { tif, .. } = built.kind else {
+            panic!("a limit order");
+        };
+        assert_eq!(tif, TimeInForce::ImmediateOrCancel);
     }
 
     #[test]
