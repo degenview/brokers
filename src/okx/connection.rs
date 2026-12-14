@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::BASE_URL;
+use super::amends::Amends;
 use super::api::Api;
 use super::descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_PASSPHRASE, FIELD_SECRET_KEY, ID};
 use super::mapping::{spec_from, split_id};
@@ -44,11 +45,26 @@ pub struct Rates {
 
 impl Rates {
     /// OKX states a commission as a negative number and a rebate as a positive one.
-    fn from_wire(dto: &FeeDto) -> Option<Self> {
+    fn new(maker: &str, taker: &str) -> Option<Self> {
         Some(Self {
-            maker: -parse_decimal(&dto.maker)?,
-            taker: -parse_decimal(&dto.taker)?,
+            maker: -parse_decimal(maker)?,
+            taker: -parse_decimal(taker)?,
         })
+    }
+
+    /// The rates of the market in fee group `group` (its `groupId`), whose quote asset is
+    /// `quote`. The answer's own top-level rates are OKX's for USDT and USDⓈ pairs and are used
+    /// only for those, and only when the answer lists no groups at all. A group that is not
+    /// listed has no rates here: another group's would be a guess.
+    fn of_market(dto: &FeeDto, group: &str, quote: &str) -> Option<Self> {
+        if !dto.fee_group.is_empty() {
+            let found = dto
+                .fee_group
+                .iter()
+                .find(|g| !group.is_empty() && g.group_id == group)?;
+            return Self::new(&found.maker, &found.taker);
+        }
+        matches!(quote, "USDT" | "USDC" | "USDG").then(|| Self::new(&dto.maker, &dto.taker))?
     }
 }
 
@@ -64,6 +80,7 @@ pub(super) enum TradeBlock {
 pub struct OkxConnection {
     pub(super) api: Arc<Api>,
     signer: Arc<OkxSigner>,
+    pub(super) amends: Arc<Amends>,
     session: Session,
     pub(super) clock: Arc<dyn Clock>,
     ws_url: String,
@@ -190,6 +207,7 @@ impl OkxConnection {
         Ok(Self {
             api,
             signer,
+            amends: Arc::new(Amends::default()),
             session,
             clock: Arc::clone(&env.clock),
             ws_url: env.ws_url().unwrap_or(WS_URL).to_owned(),
@@ -209,8 +227,8 @@ impl OkxConnection {
             .unwrap_or_default()
     }
 
-    /// The fee rates of a market, from OKX's schedule. Estimates only: the order's own fee is what
-    /// is charged.
+    /// The fee rates of a market, from OKX's schedule: those of the fee group the market is in.
+    /// Estimates only: the order's own fee is what is charged.
     pub(super) fn rates_for(&self, product: &ProductId) -> Option<Rates> {
         let now = self.clock.now_ms();
         if let Some((fetched, rates)) = lock(&self.rates).get(product.as_str())
@@ -218,17 +236,32 @@ impl OkxConnection {
         {
             return Some(*rates);
         }
+        let rates = self.read_rates(product)?;
+        lock(&self.rates).insert(product.as_str().to_owned(), (now, rates));
+        Some(rates)
+    }
+
+    fn read_rates(&self, product: &ProductId) -> Option<Rates> {
+        let (group, quote) = self.group_of(product)?;
+        let rows = self
+            .api
+            .read("/api/v5/account/trade-fee", &[("instType", "SPOT")])
+            .ok()?;
+        let dto: FeeDto = rows_of(rows).into_iter().next()?;
+        Rates::of_market(&dto, &group, &quote)
+    }
+
+    /// The fee group and quote asset of a market, as OKX lists it.
+    fn group_of(&self, product: &ProductId) -> Option<(String, String)> {
         let rows = self
             .api
             .read(
-                "/api/v5/account/trade-fee",
+                "/api/v5/public/instruments",
                 &[("instType", "SPOT"), ("instId", product.as_str())],
             )
             .ok()?;
-        let dto: FeeDto = rows_of(rows).into_iter().next()?;
-        let rates = Rates::from_wire(&dto)?;
-        lock(&self.rates).insert(product.as_str().to_owned(), (now, rates));
-        Some(rates)
+        let dto: InstrumentDto = rows_of(rows).into_iter().next()?;
+        Some((dto.group_id, dto.quote_ccy))
     }
 
     fn specs(&self, rows: Vec<Value>) -> Vec<ProductSpec> {
@@ -414,7 +447,12 @@ impl Connection for OkxConnection {
             .into_iter()
             .next()
             .ok_or_else(|| unreadable("the fee schedule"))?;
-        let rates = Rates::from_wire(&dto);
+        // The schedule is per fee group: BTC-USDT's stands for the account, as Kraken's BTC/USD
+        // does there. A group that cannot be found is no rate, not another group's.
+        let reference = ProductId::new("BTC-USDT");
+        let rates = self
+            .group_of(&reference)
+            .and_then(|(group, quote)| Rates::of_market(&dto, &group, &quote));
         Ok(FeeSummary {
             tier: dto.level,
             maker_rate: rates.map(|r| r.maker),
@@ -428,6 +466,7 @@ impl Connection for OkxConnection {
                 url: self.ws_url.clone(),
                 scrubber: self.api_scrubber(),
                 signer: Arc::clone(&self.signer),
+                amends: Arc::clone(&self.amends),
                 timing: self.timing,
                 network: Arc::clone(&self.network),
             },
@@ -476,5 +515,52 @@ impl OkxConnection {
     /// Splits an order id, or says it is not one of OKX's.
     pub(super) fn parse_id(id: &OrderId) -> Option<(String, String)> {
         split_id(id.as_str()).map(|(inst, number)| (inst.to_owned(), number.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dto(text: &str) -> FeeDto {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn d(text: &str) -> Decimal {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn rates_are_the_markets_group_and_never_another() {
+        let groups = dto(r#"{"level":"Lv1","maker":"","taker":"","feeGroup":[
+            {"groupId":"1","maker":"-0.0008","taker":"-0.001"},
+            {"groupId":"2","maker":"-0.0003","taker":"-0.0005"}]}"#);
+        let first = Rates::of_market(&groups, "1", "USDT").unwrap();
+        assert_eq!((first.maker, first.taker), (d("0.0008"), d("0.001")));
+        let second = Rates::of_market(&groups, "2", "EUR").unwrap();
+        assert_eq!((second.maker, second.taker), (d("0.0003"), d("0.0005")));
+        for group in ["3", ""] {
+            assert!(
+                Rates::of_market(&groups, group, "USDT").is_none(),
+                "{group:?}"
+            );
+        }
+        // Rebates are positive on the wire and negative here.
+        let rebate = dto(r#"{"feeGroup":[{"groupId":"1","maker":"0.0001","taker":"-0.001"}]}"#);
+        assert_eq!(
+            Rates::of_market(&rebate, "1", "USDT").unwrap().maker,
+            d("-0.0001")
+        );
+    }
+
+    #[test]
+    fn the_deprecated_top_level_rates_are_for_usdt_pairs_without_groups_only() {
+        let legacy = dto(r#"{"level":"Lv1","maker":"-0.0008","taker":"-0.001"}"#);
+        assert!(Rates::of_market(&legacy, "1", "USDT").is_some());
+        assert!(Rates::of_market(&legacy, "", "USDC").is_some());
+        assert!(Rates::of_market(&legacy, "1", "EUR").is_none());
+        assert!(Rates::of_market(&legacy, "1", "BTC").is_none());
+        let empty = dto(r#"{"level":"Lv1"}"#);
+        assert!(Rates::of_market(&empty, "1", "USDT").is_none());
     }
 }

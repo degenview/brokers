@@ -10,6 +10,7 @@
 
 #[cfg(test)]
 mod adapter_tests;
+mod amends;
 mod api;
 mod connection;
 mod descriptor;
@@ -18,6 +19,8 @@ pub mod fake;
 #[cfg(test)]
 mod leak_tests;
 mod mapping;
+#[cfg(test)]
+mod network_tests;
 mod orders;
 pub mod signer;
 mod stream;

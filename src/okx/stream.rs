@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tungstenite::Message;
 
+use super::amends::{self, Amends};
 use super::mapping::order_from;
 use super::signer::OkxSigner;
 use super::wire::OrderDto;
@@ -56,6 +57,7 @@ pub(super) struct Config {
     pub url: String,
     pub scrubber: Scrubber,
     pub signer: Arc<OkxSigner>,
+    pub amends: Arc<Amends>,
     pub timing: StreamTiming,
     pub network: Arc<dyn Network>,
 }
@@ -77,7 +79,10 @@ pub(super) fn spawn(config: Config, sink: Arc<dyn EventSink>) -> StreamHandle {
 fn run(config: &Config, sink: &dyn EventSink, stop: &AtomicBool, reconnect: &AtomicBool) {
     let mut backoff = Backoff::with(config.timing.backoff_initial, config.timing.backoff_max);
     while !stop.load(Ordering::Acquire) {
-        match session(config, sink, stop, reconnect, &mut backoff) {
+        let ended = session(config, sink, stop, reconnect, &mut backoff);
+        // Whatever ended it, no amend result is to be expected until it is subscribed again.
+        config.amends.set_live(false);
+        match ended {
             Ended::Stopped => return,
             // A requested reconnect starts again at once.
             Ended::Reconnect => continue,
@@ -98,9 +103,12 @@ enum Ended {
     Failed(String),
 }
 
-/// The login message, signed now.
-pub(super) fn login_message(signer: &OkxSigner) -> String {
+/// The login message, signed now. The signature is made for this login alone, so the scrubber is
+/// told it before the message is sent: a server that quotes it back in a refusal cannot get it
+/// into the reason that is shown.
+pub(super) fn login_message(signer: &OkxSigner, scrubber: &Scrubber) -> String {
     let login = signer.login();
+    scrubber.learn(&login.sign);
     json!({
         "op": "login",
         "args": [{
@@ -164,7 +172,10 @@ fn session(
         Ok(connected) => connected,
         Err(error) => return Ended::Failed(format!("could not connect: {error}")),
     };
-    if let Err(error) = socket.send(Message::text(login_message(&config.signer))) {
+    if let Err(error) = socket.send(Message::text(login_message(
+        &config.signer,
+        &config.scrubber,
+    ))) {
         return Ended::Failed(format!("could not log in: {error}"));
     }
     let silence = config.timing.max_silence;
@@ -222,7 +233,7 @@ fn session(
         let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
             continue;
         };
-        match handle(&value, stage, sink) {
+        match handle(&value, stage, sink, &config.amends) {
             Handled::LoggedIn if stage == Stage::LoggingIn => {
                 stage = Stage::Subscribing;
                 if let Err(error) = socket.send(Message::text(subscribe_message())) {
@@ -231,6 +242,7 @@ fn session(
             }
             Handled::Subscribed if stage == Stage::Subscribing => {
                 stage = Stage::Live;
+                config.amends.set_live(true);
                 backoff.reset();
                 sink.event(StreamEvent::Connected);
             }
@@ -255,7 +267,7 @@ fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 /// One message from the server.
-fn handle(message: &Value, stage: Stage, sink: &dyn EventSink) -> Handled {
+fn handle(message: &Value, stage: Stage, sink: &dyn EventSink, amends: &Amends) -> Handled {
     match text_of(message, "event") {
         "login" => {
             return if text_of(message, "code") == "0" {
@@ -280,9 +292,15 @@ fn handle(message: &Value, stage: Stage, sink: &dyn EventSink) -> Handled {
             };
             return Handled::Failed(refusal(what, message));
         }
+        // OKX limits the connections that may hold one channel. Past the limit it ends the
+        // subscription (after acknowledging it) and the socket stays open and silent: this
+        // connection no longer carries order updates, so it is replaced and the orders re-read.
+        "channel-conn-count-error" => {
+            return Handled::Failed(refusal("the server ended the orders subscription", message));
+        }
         // Notices (an upgrade is coming, a port is retiring) and connection counts: the server
         // closes the socket when it must, and the stream connects again.
-        "notice" | "channel-conn-count" | "channel-conn-count-error" | "unsubscribe" => {
+        "notice" | "channel-conn-count" | "unsubscribe" => {
             return Handled::Done;
         }
         _ => {}
@@ -294,11 +312,26 @@ fn handle(message: &Value, stage: Stage, sink: &dyn EventSink) -> Handled {
     let Some(rows) = message.get("data").and_then(Value::as_array) else {
         return Handled::Done;
     };
-    let orders: Vec<_> = rows
+    let dtos: Vec<OrderDto> = rows
         .iter()
         .filter_map(|row| serde_json::from_value::<OrderDto>(row.clone()).ok())
-        .filter_map(|dto| order_from(&dto))
         .collect();
+    // The answer to an amend arrives on the push that carries its `reqId`.
+    for dto in &dtos {
+        match dto.amend_result.as_str() {
+            "" => {}
+            "0" => amends.record(&dto.req_id, amends::Result::Applied),
+            other => amends.record(
+                &dto.req_id,
+                amends::Result::Refused {
+                    code: dto.code.clone(),
+                    msg: dto.msg.clone(),
+                    cancelled: other == "1",
+                },
+            ),
+        }
+    }
+    let orders: Vec<_> = dtos.iter().filter_map(order_from).collect();
     if !orders.is_empty() {
         sink.event(StreamEvent::Orders {
             orders,
@@ -346,7 +379,8 @@ mod tests {
     #[test]
     fn the_login_is_signed_over_whole_seconds_and_the_verify_path() {
         let signer = signer();
-        let message: Value = serde_json::from_str(&login_message(&signer)).unwrap();
+        let message: Value =
+            serde_json::from_str(&login_message(&signer, &Scrubber::default())).unwrap();
         assert_eq!(message["op"], "login");
         let args = &message["args"][0];
         assert_eq!(args["apiKey"], "the-api-key");
@@ -356,6 +390,52 @@ mod tests {
             args["sign"].as_str().unwrap(),
             signer.sign("1704876947GET/users/self/verify")
         );
+    }
+
+    #[test]
+    fn the_logins_signature_is_taken_out_of_any_reason_that_quotes_it() {
+        let signer = signer();
+        let scrubber = Scrubber::new(["the-api-key"]);
+        let message: Value = serde_json::from_str(&login_message(&signer, &scrubber)).unwrap();
+        let sign = message["args"][0]["sign"].as_str().unwrap().to_owned();
+        for quoted in [
+            sign.clone(),
+            sign.replace('/', "\\/"),
+            sign.replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D"),
+        ] {
+            let shown = safe_reason(&scrubber, &format!("login failed for sign {quoted} at"));
+            assert!(!shown.contains(&sign[..20]), "{shown}");
+        }
+    }
+
+    #[test]
+    fn an_amend_answer_is_recorded_for_the_amend_that_waits() {
+        let amends = Amends::default();
+        let sink = Collect::default();
+        let mut applied = push("live");
+        applied["data"][0]["reqId"] = json!("r1");
+        applied["data"][0]["amendResult"] = json!("0");
+        let mut refused = push("live");
+        refused["data"][0]["reqId"] = json!("r2");
+        refused["data"][0]["amendResult"] = json!("-1");
+        refused["data"][0]["code"] = json!("51503");
+        refused["data"][0]["msg"] = json!("gone");
+        for message in [&applied, &refused, &push("live")] {
+            handle(message, Stage::Live, &sink, &amends);
+        }
+        let none = std::time::Duration::ZERO;
+        assert_eq!(amends.wait("r1", none), Some(amends::Result::Applied));
+        assert_eq!(
+            amends.wait("r2", none),
+            Some(amends::Result::Refused {
+                code: "51503".into(),
+                msg: "gone".into(),
+                cancelled: false
+            })
+        );
+        assert_eq!(amends.wait("", none), None);
     }
 
     #[test]
@@ -377,16 +457,25 @@ mod tests {
     #[test]
     fn an_order_push_becomes_an_order_and_nothing_else_does() {
         let sink = Collect::default();
-        assert_eq!(handle(&push("live"), Stage::Live, &sink), Handled::Done);
-        let account = json!({"arg": {"channel": "account"}, "data": [{"details": []}]});
-        assert_eq!(handle(&account, Stage::Live, &sink), Handled::Done);
         assert_eq!(
-            handle(&json!({"hello": 1}), Stage::Live, &sink),
+            handle(&push("live"), Stage::Live, &sink, &Amends::default()),
+            Handled::Done
+        );
+        let account = json!({"arg": {"channel": "account"}, "data": [{"details": []}]});
+        assert_eq!(
+            handle(&account, Stage::Live, &sink, &Amends::default()),
+            Handled::Done
+        );
+        assert_eq!(
+            handle(&json!({"hello": 1}), Stage::Live, &sink, &Amends::default()),
             Handled::Done
         );
         // A row that is not an order is skipped, not an error.
         let junk = json!({"arg": {"channel": "orders"}, "data": [{"nothing": 1}, 7]});
-        assert_eq!(handle(&junk, Stage::Live, &sink), Handled::Done);
+        assert_eq!(
+            handle(&junk, Stage::Live, &sink, &Amends::default()),
+            Handled::Done
+        );
         let events = sink.0.lock().unwrap();
         assert_eq!(events.len(), 1);
         let StreamEvent::Orders { orders, snapshot } = &events[0] else {
@@ -401,9 +490,13 @@ mod tests {
     fn the_answers_to_the_login_and_the_subscription_are_told_from_refusals() {
         let sink = Collect::default();
         let ok = json!({"event": "login", "code": "0", "msg": "", "connId": "a"});
-        assert_eq!(handle(&ok, Stage::LoggingIn, &sink), Handled::LoggedIn);
+        assert_eq!(
+            handle(&ok, Stage::LoggingIn, &sink, &Amends::default()),
+            Handled::LoggedIn
+        );
         let refused = json!({"event": "error", "code": "60032", "msg": "API key doesn't exist"});
-        let Handled::Failed(reason) = handle(&refused, Stage::LoggingIn, &sink) else {
+        let Handled::Failed(reason) = handle(&refused, Stage::LoggingIn, &sink, &Amends::default())
+        else {
             panic!("a refusal");
         };
         assert!(
@@ -412,23 +505,44 @@ mod tests {
         );
         let bad_login = json!({"event": "login", "code": "60009", "msg": "Login failed."});
         assert!(matches!(
-            handle(&bad_login, Stage::LoggingIn, &sink),
+            handle(&bad_login, Stage::LoggingIn, &sink, &Amends::default()),
             Handled::Failed(_)
         ));
         let sub = json!({"event": "subscribe", "arg": {"channel": "orders", "instType": "SPOT"}});
-        assert_eq!(handle(&sub, Stage::Subscribing, &sink), Handled::Subscribed);
+        assert_eq!(
+            handle(&sub, Stage::Subscribing, &sink, &Amends::default()),
+            Handled::Subscribed
+        );
         let other = json!({"event": "subscribe", "arg": {"channel": "account"}});
-        assert_eq!(handle(&other, Stage::Subscribing, &sink), Handled::Done);
+        assert_eq!(
+            handle(&other, Stage::Subscribing, &sink, &Amends::default()),
+            Handled::Done
+        );
         let not_logged_in = json!({"event": "error", "code": "60011", "msg": "Please log in"});
-        let Handled::Failed(reason) = handle(&not_logged_in, Stage::Subscribing, &sink) else {
+        let Handled::Failed(reason) = handle(
+            &not_logged_in,
+            Stage::Subscribing,
+            &sink,
+            &Amends::default(),
+        ) else {
             panic!("a refusal");
         };
         assert!(reason.contains("subscription"), "{reason}");
+        // OKX ends a subscription past its connection limit: this connection carries no orders.
+        let ended = json!({"event": "channel-conn-count-error", "channel": "orders",
+            "connCount": "20", "connId": "abc"});
+        let Handled::Failed(reason) = handle(&ended, Stage::Live, &sink, &Amends::default()) else {
+            panic!("a subscription that was ended is a lost connection");
+        };
+        assert!(reason.contains("ended the orders subscription"), "{reason}");
         for notice in [
             json!({"event": "notice", "code": "64008", "msg": "upgrade"}),
             json!({"event": "channel-conn-count", "channel": "orders", "connCount": "2"}),
         ] {
-            assert_eq!(handle(&notice, Stage::Live, &sink), Handled::Done);
+            assert_eq!(
+                handle(&notice, Stage::Live, &sink, &Amends::default()),
+                Handled::Done
+            );
         }
         assert!(sink.0.lock().unwrap().is_empty());
     }

@@ -68,7 +68,10 @@ Nothing else is verified: no request with a real key was sent to OKX.
   modes 3 (multi-currency margin) and 4 (portfolio margin) a spot order can borrow, and OKX's own
   rules for its trade mode differ; the adapter reads the balances but does not trade, and says why.
 * Never written to an error, a log, a snapshot or a `Debug` print: the key, the secret, the
-  passphrase and the signature. `leak_tests.rs` makes servers echo every request back, at every
+  passphrase and the signature. A signature exists for one request only, so the shared HTTP client
+  tells the scrubber each signature it sends (any signed header whose name contains "sign", in the
+  forms it takes in JSON and in a query) before the request goes out, and the WebSocket login does
+  the same. `leak_tests.rs` makes servers echo every request back, at every
   status and in OKX's own envelope, and checks all of it.
 
 ## What is implemented
@@ -79,7 +82,7 @@ Nothing else is verified: no request with a real key was sent to OKX.
 | Balances | `GET /account/balance` | `availBal` available, `frozenBal` held. |
 | Markets | `GET /public/instruments?instType=SPOT` | Tick `tickSz`, step `lotSz`, minimum `minSz`. A market with a rule missing, or that is not an ordinary one (pre-market, rebase), is **not offered**; one that is not `live` is listed and says why it cannot be traded. |
 | Quote | `GET /market/ticker` | Best bid and ask, last. |
-| Fee schedule | `GET /account/trade-fee` | Sign flipped: OKX states a commission as negative. Cached ten minutes. |
+| Fee schedule | `GET /account/trade-fee` | Sign flipped: OKX states a commission as negative. A market's rates are those of its fee group (`groupId` on the instrument, matched in `feeGroup`); OKX's top-level `maker` and `taker` are deprecated and for USDT and USDⓈ pairs only, so they are used only when no group is listed and the market is one of those. A group that is not listed has no fee estimate. Cached ten minutes. |
 | Preview | estimates | OKX has **no test order and no preview**. Figures are worked out from the book and the fee schedule, and are estimates. |
 | Place | `POST /trade/order` | Sent once. Limit (GTC, IOC, FOK), post-only, market. |
 | Cancel | `POST /trade/cancel-order` | One request per order. |
@@ -100,7 +103,10 @@ algo-order interface with its own ids and states, which this adapter does not us
 * **Market orders** are sized in the asset traded (`tgtCcy=base_ccy`), because OKX's default for a
   market buy is an amount of the quote asset. `banAmend=true` is sent with them.
 * **Amend** is in place and **asynchronous**: the reply says the request was accepted, the order's
-  own state (read or pushed) says whether it was applied. `newSz` is the *new total* size, as the
+  own state (read or pushed) says whether it was applied. With the account stream up, the amend
+  waits (up to 3 seconds) for the push that carries its `reqId` and `amendResult`, so a refusal
+  OKX makes after accepting is reported as one; without the stream the order's next read shows
+  how it went. `newSz` is the *new total* size, as the
   guide states. A failed amend never cancels the order (`cxlOnFail: false`).
 * **History** is two endpoints, by age (7 days, then the archive of 3 months); **fills** likewise (3
   days, then the history). The cursor names the list it belongs to, so a page boundary neither
@@ -121,6 +127,9 @@ reason in `data[0].sCode`; `Api` reads that first.
   may be this one.
 * `50111`, `50113`, `50119` and friends are authentication errors; `50120` is a permission error;
   `50011`, `50013`, `50040` and `50061` are rate limits (the order is not retried).
+* Only OKX's own `51603` ("order does not exist") says an order is absent when its client id is
+  looked up. A 404 without it (a gateway, a proxy) leaves the order unconfirmed, so a placed order
+  is never settled as "not placed" by a bare 404 and sent twice.
 * `51400`, `51401`, `51402` and `51503` after a cancel or amend (already cancelled, filled, or not found) are answered by
   reading the order.
 * A cancel is a **request**: `Requested` means OKX said it would cancel.
@@ -136,6 +145,10 @@ reason in `data[0].sCode`; `Api` reads that first.
 * OKX sends **no snapshot** when a subscription is made; the runtime re-reads the orders on every
   connect, which finds whatever changed while the stream was down. Pushes carry the same fields REST
   lists, and a push may arrive twice (the book ignores a repeat).
+* **Subscription ended.** OKX limits the connections that may hold the `orders` channel; past it
+  the server acknowledges the subscription and then sends `channel-conn-count-error`, leaving the
+  socket open and silent. That is a lost connection: it is dropped, replaced, and the orders
+  re-read.
 * **Keepalive.** OKX closes a connection with no message for 30 seconds and sends no pings of its
   own. After half the silence limit of quiet the adapter sends the text `ping`; the text `pong`
   that comes back is the proof of life.

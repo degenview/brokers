@@ -750,8 +750,11 @@ fn trade_fee_needs_an_instrument_type_and_is_negative() {
     let missing = api.get("/api/v5/account/trade-fee");
     assert_eq!((missing.status, missing.code().as_str()), (400, "50014"));
     let fee = api.get("/api/v5/account/trade-fee?instType=SPOT").row();
+    // The top-level rates are OKX's deprecated ones and the fake leaves them empty; the group's
+    // are the schedule.
+    let group = &fee["feeGroup"][0];
     assert_eq!(
-        (text_of(&fee, "maker"), text_of(&fee, "taker")),
+        (text_of(group, "maker"), text_of(group, "taker")),
         (Some("-0.0008"), Some("-0.001"))
     );
     assert_eq!(fee["instType"], "SPOT");

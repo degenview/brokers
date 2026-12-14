@@ -71,6 +71,8 @@ pub struct InstrumentDto {
     pub rule_type: String,
     pub open_type: String,
     pub cont_td_sw_time: String,
+    /// The fee group the market's rates are listed under.
+    pub group_id: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -87,7 +89,19 @@ pub struct TickerDto {
 #[serde(default)]
 pub struct FeeDto {
     pub level: String,
-    /// Negative is a commission paid, positive a rebate.
+    /// The rates of USDT and USDⓈ pairs only: OKX marks these two fields deprecated, in favour of
+    /// `feeGroup`. Negative is a commission paid, positive a rebate.
+    pub maker: String,
+    pub taker: String,
+    /// Each fee group's rates; a market names its group in `groupId`.
+    #[serde(rename = "feeGroup")]
+    pub fee_group: Vec<FeeGroupDto>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FeeGroupDto {
+    pub group_id: String,
     pub maker: String,
     pub taker: String,
 }
@@ -114,6 +128,12 @@ pub struct OrderDto {
     pub c_time: String,
     pub u_time: String,
     pub cancel_source: String,
+    /// On a push that answers an amend: the `reqId` it was sent with, how it went (`0` applied,
+    /// `-1` refused, `1` refused and the order cancelled) and OKX's code and text for a refusal.
+    pub req_id: String,
+    pub amend_result: String,
+    pub code: String,
+    pub msg: String,
 }
 
 #[derive(Debug, Default, Deserialize)]

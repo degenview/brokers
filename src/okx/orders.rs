@@ -8,6 +8,7 @@
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
+use super::amends;
 use super::connection::{OkxConnection, Rates, rows_of};
 use super::mapping::{
     client_id_matches, compound_id, fill_from, order_body, order_from, wire_client_id,
@@ -37,6 +38,12 @@ const FILLS_DAYS: i64 = 3;
 const MAX_OPEN_PAGES: usize = 50;
 /// How many pages of history a search for one order reads at most.
 const MAX_SEARCH_PAGES: usize = 20;
+/// How long an amend waits for OKX's answer on the stream before it is left to the order's own
+/// state.
+const AMEND_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// OKX's "order does not exist". Only this code says an order is absent: a bare 404 from a
+/// gateway, a proxy or a moved endpoint says nothing about the order.
+const NO_SUCH_ORDER: &str = "51603";
 /// How far before an order's own time a lookup by client id starts, in milliseconds.
 const LOOKBACK_MS: i64 = 120_000;
 
@@ -120,6 +127,11 @@ pub(super) fn estimate(
         fees,
         total,
     }
+}
+
+/// Whether OKX itself said the order does not exist.
+fn order_is_absent(error: &BrokerError) -> bool {
+    error.kind == ErrorKind::NotFound && error.code.as_deref() == Some(NO_SUCH_ORDER)
 }
 
 fn page_size(asked: u32) -> u32 {
@@ -269,7 +281,7 @@ impl OkxConnection {
                 }
                 _ => CancelOutcome::Rejected(refusal.to_string()),
             },
-            Err(error) if error.kind == ErrorKind::NotFound => CancelOutcome::NotFound,
+            Err(error) if order_is_absent(&error) => CancelOutcome::NotFound,
             Err(_) => CancelOutcome::Rejected(refusal.to_string()),
         }
     }
@@ -333,8 +345,9 @@ impl OkxConnection {
                 .iter()
                 .filter(|dto| client_id_matches(&dto.cl_ord_id, client_id.as_str()))
                 .find_map(order_from)),
-            // "Order does not exist": none was placed, or it was cancelled unfilled long ago.
-            Err(error) if error.kind == ErrorKind::NotFound => Ok(None),
+            // "Order does not exist": none was placed, or it was cancelled unfilled long ago. A
+            // 404 without that code is no such answer: the order stays unconfirmed.
+            Err(error) if order_is_absent(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -526,6 +539,21 @@ impl OkxConnection {
         Ok(Page { items, next_cursor })
     }
 
+    /// OKX accepted an amend and then refused it: said so with OKX's own reason. Never an
+    /// `OutcomeUnknown`: the answer is certain, and the order is as it was (or cancelled, said so).
+    fn amend_refusal(&self, code: &str, msg: &str, cancelled: bool) -> BrokerError {
+        let named = super::api::classify(code, msg, false);
+        let mut error = if matches!(named.kind, ErrorKind::OutcomeUnknown) {
+            BrokerError::new(ErrorKind::Rejected, named.user_text.clone())
+        } else {
+            named
+        };
+        if cancelled {
+            error.user_text = format!("{} OKX cancelled the order.", error.user_text);
+        }
+        self.api.clean(error)
+    }
+
     /// Why an order cannot be changed in place here, before anything is read or sent.
     fn check_editable(order: &LiveOrder, change: &OrderChange) -> Result<()> {
         if order.order_type != OrderType::Limit {
@@ -630,10 +658,24 @@ impl OkxConnection {
         }
         // A failed change leaves the order as it was: never cancelled because of one.
         body.insert("cxlOnFail".into(), Value::Bool(false));
-        body.insert("reqId".into(), Value::String(request_id()));
+        let req_id = request_id();
+        body.insert("reqId".into(), Value::String(req_id.clone()));
         self.api
             .write("/api/v5/trade/amend-order", &Value::Object(body))?;
-        // Accepted, not applied: OKX says how it went on the order's own channel.
+        // Accepted is not applied: OKX's answer comes on the `orders` channel, in the push that
+        // carries this `reqId`. With the stream up it is waited for, so a refusal is reported
+        // now and not found a minute later by a read. Without the stream, or when the answer is
+        // slow, the order's own state says how it went.
+        if self.amends.is_live() {
+            match self.amends.wait(&req_id, AMEND_WAIT) {
+                Some(amends::Result::Refused {
+                    code,
+                    msg,
+                    cancelled,
+                }) => return Err(self.amend_refusal(&code, &msg, cancelled)),
+                Some(amends::Result::Applied) | None => {}
+            }
+        }
         Ok(EditOutcome::Native)
     }
 }

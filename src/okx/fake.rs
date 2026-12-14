@@ -1519,7 +1519,7 @@ fn trade_fee(state: &State, query: &HashMap<String, String>, now: i64) -> Reply 
     }
     let (maker, taker) = (s(-state.maker_rate), s(-state.taker_rate));
     ok(json!([{
-        "level": "Lv1", "instType": kind, "maker": maker, "taker": taker, "makerU": "",
+        "level": "Lv1", "instType": kind, "maker": "", "taker": "", "makerU": "",
         "takerU": "", "makerUSDC": maker, "takerUSDC": taker, "ruleType": "normal",
         "category": "1", "delivery": "", "exercise": "", "fiat": [], "ts": now.to_string(),
         "feeGroup": [{"groupId": "12", "maker": maker, "taker": taker, "rpiMaker": maker}]

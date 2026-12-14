@@ -470,3 +470,133 @@ fn a_preview_states_estimates_and_a_stop_order_is_refused_in_it() {
         "a preview places nothing"
     );
 }
+
+#[derive(Default)]
+struct Events(std::sync::Mutex<Vec<crate::model::events::StreamEvent>>);
+impl crate::model::events::EventSink for Events {
+    fn event(&self, event: crate::model::events::StreamEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn amendable(exchange: &OkxExchange) -> (Box<dyn Connection>, crate::model::types::LiveOrder) {
+    let connection = connect(exchange);
+    let placed = connection
+        .place(&limit(Side::Buy, "0.001", "80000.0"), &client(7))
+        .unwrap();
+    let order = connection.order(&placed.order_id).unwrap();
+    (connection, order)
+}
+
+#[test]
+fn an_amend_that_okx_accepts_and_then_refuses_is_reported_as_refused() {
+    let exchange = OkxExchange::start();
+    let (connection, order) = amendable(&exchange);
+    let events = Arc::new(Events::default());
+    let mut handle = connection.open_stream(events.clone()).unwrap();
+    wait_for("the stream", || {
+        events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, crate::model::events::StreamEvent::Connected))
+    });
+    exchange.rest.with_state(|s| {
+        s.amend_fails_later = Some(("51503".to_owned(), "Order has been filled".to_owned()))
+    });
+    let change = OrderChange {
+        price: Some(d("79000.0")),
+        ..Default::default()
+    };
+    let error = connection.amend(&order, &change).unwrap_err();
+    assert_ne!(error.kind, ErrorKind::OutcomeUnknown);
+    assert_eq!(error.code.as_deref(), Some("51503"));
+    // Nothing changed.
+    assert_eq!(
+        connection.order(&order.id).unwrap().limit_price,
+        Some(d("80000.0"))
+    );
+    // And the next amend, which goes through, is not blamed for it.
+    connection.amend(&order, &change).unwrap();
+    handle.stop();
+}
+
+#[test]
+fn an_amend_with_the_stream_up_waits_for_the_answer_and_reports_success() {
+    let exchange = OkxExchange::start();
+    let (connection, order) = amendable(&exchange);
+    let events = Arc::new(Events::default());
+    let mut handle = connection.open_stream(events.clone()).unwrap();
+    wait_for("the stream", || !events.0.lock().unwrap().is_empty());
+    let change = OrderChange {
+        size: Some(d("0.002")),
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    connection.amend(&order, &change).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    handle.stop();
+}
+
+#[test]
+fn a_bare_404_does_not_say_an_order_is_absent() {
+    use super::fake::Fault;
+    let exchange = OkxExchange::start();
+    let connection = connect(&exchange);
+    // OKX itself says no such order: the lookup answers "none".
+    assert!(
+        connection
+            .find_submission(&client(1), &ProductId::new(MARKET), 0)
+            .unwrap()
+            .is_none()
+    );
+    // A gateway's 404 says nothing: the order stays unconfirmed.
+    exchange
+        .rest
+        .with_state(|s| s.fault_for_next_request = Some(Fault::Status(404)));
+    let answer = connection.find_submission(&client(1), &ProductId::new(MARKET), 0);
+    assert!(answer.is_err(), "{answer:?}");
+    // The same for reading one order and for what a cancel then concludes.
+    exchange
+        .rest
+        .with_state(|s| s.fault_for_next_request = Some(Fault::Status(404)));
+    assert!(connection.order(&OrderId::new("BTC-USDT:1")).is_err());
+    let missing = connection.order(&OrderId::new("BTC-USDT:1")).unwrap_err();
+    assert_eq!(missing.code.as_deref(), Some("51603"));
+}
+
+#[test]
+fn fees_come_from_the_markets_fee_group() {
+    let exchange = OkxExchange::start();
+    let connection = connect(&exchange);
+    // The fake lists the rates in the group only, as OKX now does.
+    let preview = connection
+        .preview(&limit(Side::Buy, "0.001", "80000.0"))
+        .unwrap();
+    assert_eq!(preview.fees, Some(d("0.0640000")));
+    let summary = connection.fee_summary().unwrap();
+    assert_eq!(summary.maker_rate, Some(d("0.0008")));
+    assert_eq!(summary.taker_rate, Some(d("0.001")));
+    // A group the schedule does not list gets no rate, not another group's.
+    exchange.rest.with_state(|s| {
+        for instrument in &mut s.instruments {
+            instrument.group_id = "99".to_owned();
+        }
+    });
+    let connection = connect(&exchange);
+    let preview = connection
+        .preview(&limit(Side::Buy, "0.001", "80000.0"))
+        .unwrap();
+    assert_eq!(preview.fees, None);
+    assert_eq!(preview.order_total, None);
+    assert_eq!(connection.fee_summary().unwrap().maker_rate, None);
+}

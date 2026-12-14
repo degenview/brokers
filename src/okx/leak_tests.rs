@@ -17,7 +17,18 @@ use crate::model::types::{ClientOrderId, OrderDraft, OrderKind, ProductId, Side,
 use crate::runtime::{BrokerRuntime, NoticeSink, RuntimeConfig, Status, Waker};
 use crate::testing::mock::{MockServer, RecordedRequest, Reply};
 
+/// Every signature a request in these tests carried: made per request, so the scrubber cannot know
+/// it beforehand, and an echo of it must still not get out.
+static SIGNATURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 fn assert_clean(text: &str, context: &str) {
+    let signatures = SIGNATURES.lock().unwrap().clone();
+    for signature in signatures {
+        assert!(
+            !text.contains(&signature),
+            "{context} leaked a signature: {text}"
+        );
+    }
     for secret in [API_KEY, SECRET_KEY, PASSPHRASE] {
         assert!(
             !text.contains(secret),
@@ -29,6 +40,9 @@ fn assert_clean(text: &str, context: &str) {
 /// What a server that repeats the request back would say: method, address, key, passphrase,
 /// signature, body.
 fn echo(request: &RecordedRequest) -> String {
+    if let Some(signature) = request.header("ok-access-sign") {
+        SIGNATURES.lock().unwrap().push(signature.to_owned());
+    }
     format!(
         "{} {} key={} pass={} sign={} body={}",
         request.method,

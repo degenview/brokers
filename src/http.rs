@@ -398,6 +398,13 @@ impl HttpClient {
             }
             _ => (self.signer.headers(&parts)?, None),
         };
+        // A signature is made for this request alone, so the scrubber cannot have been told it:
+        // it learns it here, before anything can echo it into an error.
+        for (name, value) in &headers {
+            if name.to_ascii_lowercase().contains("sign") {
+                self.scrubber.learn(value);
+            }
+        }
         let suffix = self.signer.query_suffix(&parts)?;
         let full_query = match (own_query.is_empty(), suffix.is_empty()) {
             (_, true) => own_query,
