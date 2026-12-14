@@ -146,6 +146,11 @@ pub fn order_body(draft: &OrderDraft, td_mode: &str, client_id: &str) -> Result<
                 }
                 (TimeInForce::ImmediateOrCancel, false) => "ioc",
                 (TimeInForce::FillOrKill, false) => "fok",
+                (TimeInForce::Day, _) => {
+                    return Err(BrokerError::unsupported(
+                        "Day orders are not available for OKX: they last until cancelled.",
+                    ));
+                }
                 (TimeInForce::GoodTilDate(_), _) => {
                     return Err(BrokerError::unsupported(
                         "Good-til-date orders are not available for OKX here.",

@@ -68,6 +68,7 @@ pub fn order_configuration(draft: &OrderDraft) -> Result<Value> {
                 }})
             }
             TimeInForce::ImmediateOrCancel => return Err(unsupported("Immediate-or-cancel")),
+            TimeInForce::Day => return Err(unsupported("Day")),
         },
         OrderKind::StopLimit {
             base_size,

@@ -27,6 +27,8 @@ pub enum TicketKind {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TicketTif {
+    /// Until the end of the session (a stock order).
+    Day,
     GoodTilCancelled,
     FillOrKill,
 }
@@ -198,6 +200,7 @@ impl TicketDraft {
                     base_size,
                     price,
                     tif: match self.tif {
+                        TicketTif::Day => TimeInForce::Day,
                         TicketTif::GoodTilCancelled => TimeInForce::GoodTilCancelled,
                         TicketTif::FillOrKill => TimeInForce::FillOrKill,
                     },
@@ -217,7 +220,12 @@ impl TicketDraft {
                                 direction: StopDirection::for_stop(
                                     self.side, stop_price, reference,
                                 ),
-                                tif: TimeInForce::GoodTilCancelled,
+                                // A stop order rests until cancelled, unless the ticket says it
+                                // lasts the day (the only choice a stock's fractional order has).
+                                tif: match self.tif {
+                                    TicketTif::Day => TimeInForce::Day,
+                                    _ => TimeInForce::GoodTilCancelled,
+                                },
                             }),
                             None => {
                                 issues.push(issue(
@@ -445,6 +453,42 @@ mod tests {
             let draft = ticket.build(ctx).unwrap();
             assert_eq!(draft.working_price(), Some(d("90000.00")));
         });
+    }
+
+    #[test]
+    fn a_day_order_builds_as_a_day_order_and_only_where_the_market_offers_it() {
+        let (spec, quote, balances) = (spec(), quote(), balances());
+        let mut caps = caps();
+        // The context is rebuilt for each capability list.
+        fn ctx<'a>(
+            caps: &'a Capabilities,
+            spec: &'a ProductSpec,
+            quote: &'a Quote,
+            balances: &'a [Balance],
+        ) -> TicketContext<'a> {
+            TicketContext {
+                spec,
+                caps,
+                quote: Some(quote),
+                balances,
+                fees: None,
+                now_ms: NOW,
+            }
+        }
+        let day = TicketDraft {
+            tif: TicketTif::Day,
+            ..limit("0.001", "90000.00")
+        };
+        assert!(
+            !day.can_submit(&ctx(&caps, &spec, &quote, &balances)),
+            "this market has no day orders"
+        );
+        caps.tif.push(TifKind::Day);
+        let built = day.build(&ctx(&caps, &spec, &quote, &balances)).unwrap();
+        let OrderKind::Limit { tif, .. } = built.kind else {
+            panic!("a limit order");
+        };
+        assert_eq!(tif, TimeInForce::Day);
     }
 
     #[test]
