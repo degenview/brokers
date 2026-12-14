@@ -305,6 +305,8 @@ struct OrderState {
     side: Option<Side>,
     kind: String,
     qty: Option<Decimal>,
+    /// A market order sized in the quote asset (`cash_order_qty`) has this instead of `qty`.
+    cash_qty: Option<Decimal>,
     limit_price: Option<Decimal>,
     stop_price: Option<Decimal>,
     triggered: bool,
@@ -366,6 +368,9 @@ impl OrderState {
         }
         if let Some(value) = dec(item, "order_qty") {
             self.qty = Some(value);
+        }
+        if let Some(value) = dec(item, "cash_order_qty") {
+            self.cash_qty = Some(value);
         }
         if let Some(value) = dec(item, "limit_price") {
             self.limit_price = Some(value);
@@ -464,7 +469,11 @@ impl OrderState {
     fn to_order(&self, id: &str) -> Option<LiveOrder> {
         let side = self.side?;
         let status = self.status?;
-        let qty = self.qty.filter(|q| *q > Decimal::ZERO)?;
+        let size = match (self.qty, self.cash_qty) {
+            (Some(qty), _) if qty > Decimal::ZERO => OrderSize::Base(qty),
+            (None, Some(cash)) if cash > Decimal::ZERO => OrderSize::Quote(cash),
+            _ => return None,
+        };
         let (order_type, limit_price, stop_price) = match self.kind.as_str() {
             "market" => (OrderType::Market, None, None),
             "limit" => (OrderType::Limit, Some(self.limit_price?), None),
@@ -510,7 +519,7 @@ impl OrderState {
             order_type,
             status,
             tif,
-            size: Some(OrderSize::Base(qty)),
+            size: Some(size),
             limit_price,
             stop_price,
             stop_direction,
@@ -927,6 +936,87 @@ mod tests {
                 sink.0.lock().unwrap().clear();
             }
         }
+    }
+
+    /// Sequences other clients recorded from the real `executions` channel (2025 and 2026; the
+    /// frames here are written out by hand to the shapes they showed, not copied). Each was once
+    /// read wrongly or worth keeping: a market buy sized in the quote asset (`cash_order_qty`,
+    /// which made every frame a "gap" and so a re-read of everything), an order that is `filled`
+    /// with no `trade` before it, and an edit (`amended`) that carries only the new quantity.
+    #[test]
+    fn sequences_recorded_from_the_real_channel_are_followed() {
+        // A market buy of 5 USD: no `order_qty` at all, and sparse `new` and `filled` frames.
+        let mut book = ExecutionBook::default();
+        let pending = json!({"order_id": "OOP3PS", "symbol": "BTC/USD", "cash_order_qty": 5.0,
+            "cum_cost": 0.0, "time_in_force": "GTC", "exec_type": "pending_new", "side": "buy",
+            "order_type": "market", "order_userref": 0, "limit_price": 0.0, "stop_price": 0.0,
+            "order_status": "pending_new", "fee_usd_equiv": 0.0, "fee_ccy_pref": "fciq",
+            "timestamp": "2025-02-12T06:51:00.856210Z"});
+        let (found, gap) = orders(&mut book, "update", json!([pending]));
+        assert!(!gap, "an order sized in the quote asset is a whole order");
+        assert_eq!(found[0].size, Some(OrderSize::Quote(d("5"))));
+        assert_eq!(found[0].order_type, OrderType::Market);
+        let new = json!({"timestamp": "2025-02-12T06:51:00.856210Z", "order_status": "new",
+            "exec_type": "new", "order_userref": 0, "order_id": "OOP3PS"});
+        let (found, gap) = orders(&mut book, "update", json!([new]));
+        assert!(!gap);
+        assert_eq!(found[0].status, OrderStatus::Open);
+        let trade = json!({"order_id": "OOP3PS", "order_userref": 0, "exec_id": "TEAD5R",
+            "exec_type": "trade", "trade_id": 79789750, "symbol": "BTC/USD", "side": "buy",
+            "last_qty": 5.218e-05, "last_price": 95815.7, "liquidity_ind": "t", "cost": 5.0,
+            "order_type": "market", "order_status": "partially_filled", "cum_qty": 5.218e-05,
+            "cum_cost": 5.0, "avg_price": 95822.2, "fee_usd_equiv": 0.02,
+            "fees": [{"asset": "USD", "qty": 0.02}], "timestamp": "2025-02-12T06:51:00.856210Z"});
+        let (found, _) = orders(&mut book, "update", json!([trade]));
+        assert_eq!(
+            found[0].filled_size,
+            d("0.00005218"),
+            "an exponent keeps its digits"
+        );
+        assert_eq!(found[0].fees, d("0.02"));
+        let filled = json!({"timestamp": "2025-02-12T06:51:00.856210Z", "order_status": "filled",
+            "exec_type": "filled", "cum_qty": 5.218e-05, "cum_cost": 5.0, "fee_usd_equiv": 0.02,
+            "avg_price": 95822.2, "order_userref": 0, "order_id": "OOP3PS"});
+        let (found, _) = orders(&mut book, "update", json!([filled]));
+        assert_eq!(found[0].status, OrderStatus::Filled);
+
+        // A market sell that is reported `filled` without any `trade` before it (a gap in the
+        // sequence numbers): the order is filled, and its fee is not known from this frame.
+        let mut book = ExecutionBook::default();
+        let pending = json!({"order_id": "ONUNU3", "symbol": "BTC/USD", "order_qty": 0.00005,
+            "cum_cost": 0.0, "time_in_force": "GTC", "exec_type": "pending_new", "side": "sell",
+            "order_type": "market", "order_status": "pending_new",
+            "timestamp": "2025-02-12T07:05:38.800000Z"});
+        orders(&mut book, "update", json!([pending]));
+        let filled = json!({"timestamp": "2025-02-12T07:05:38.827395Z", "order_status": "filled",
+            "exec_type": "filled", "cum_qty": 5e-05, "cum_cost": 4.79315, "fee_usd_equiv": 0.01917,
+            "avg_price": 95863.0, "order_userref": 0, "order_id": "ONUNU3"});
+        let (found, gap) = orders(&mut book, "update", json!([filled]));
+        assert!(!gap);
+        assert_eq!(found[0].status, OrderStatus::Filled);
+        assert_eq!(found[0].filled_size, d("0.00005"));
+        assert_eq!(found[0].average_price, Some(d("95863")));
+
+        // An edit in the book: only the new quantity is in the frame, and the same order is
+        // announced again, whole, when a second subscription starts.
+        let mut book = ExecutionBook::default();
+        orders(&mut book, "update", json!([full("OCAP16")]));
+        let amended = json!({"order_id": "OCAP16", "exec_type": "amended", "order_status": "new",
+            "order_qty": 0.002, "limit_price": 90010.5, "amended": true, "reason": "User requested",
+            "timestamp": "2025-02-12T07:10:00.000000Z"});
+        let (found, _) = orders(&mut book, "update", json!([amended]));
+        assert_eq!(found[0].size, Some(OrderSize::Base(d("0.002"))));
+        assert_eq!(found[0].limit_price, Some(d("90010.5")));
+        assert_eq!(found[0].status, OrderStatus::Open);
+        let canceled = json!({"order_id": "OCAP16", "exec_type": "canceled",
+            "order_status": "canceled", "cancel_reason": "User requested",
+            "reason": "User requested", "cum_qty": 0.0, "avg_price": 0.0});
+        let (found, _) = orders(&mut book, "update", json!([canceled]));
+        assert_eq!(found[0].status, OrderStatus::Cancelled);
+        assert_eq!(
+            found[0].average_price, None,
+            "an average of zero is no price"
+        );
     }
 
     #[test]

@@ -47,6 +47,25 @@ published:
   (`pending_new`, `new`, `trade`) are followed to the right state, including a trade that says
   `partially_filled` with the whole quantity filled. They were rebuilt from the page's field
   lists, not downloaded as JSON.
+* **Real captured answers from other clients (2015 to 2026).** About fifty answers recorded
+  from the live service by open-source projects (REST: `OpenOrders`, `ClosedOrders`, `QueryOrders`,
+  `QueryTrades`, `TradesHistory`, `BalanceEx`, `AddOrder` and its errors, for market, limit,
+  stop, take-profit and trailing orders; WebSocket `executions`: limit, market, quote-sized market,
+  amended, cancelled, partially filled and triggered stop orders, and a snapshot) were read through
+  this adapter's readers once, and every one decoded. They are not in this repository (their
+  licences are not ours to assume); the shapes they showed are written out by hand in
+  `published_examples_tests.rs` and `stream.rs`. They found one fault, now fixed: a market buy
+  sized in the quote asset (`cash_order_qty`, no `order_qty`) made every one of its frames a
+  "missed message", so each re-read everything. They also showed, and the adapter handles:
+  `reason` and `refid` as `null`, `userref` `null` when `cl_ord_id` is set, `aclass: "forex"` in
+  `descr` and trades, no `time_in_force` on market orders, `price` as the trigger and `price2` as
+  the limit of a stop-limit, trailing-stop prices written as percentages, a trade reported
+  `partially_filled` with everything filled and then `filled`, a `filled` frame with no trade
+  before it, an `amended` frame with only the new quantity, a stop that `triggers` before it is
+  `new` again, and earning and tokenized balances (`USDT.M`, `AMBRx.T`). What they did **not**
+  contain: `GetApiKeyInfo`, `AmendOrder`, current `TradeVolume`, the `status` and `heartbeat`
+  channels, a WebSocket frame with a `cl_ord_id`, or any error other than `EOrder:Insufficient
+  funds` and `EAPI:Invalid key`.
 * **Kraken's own examples.** `published_examples_tests.rs` reads the example answer of every private
   endpoint the adapter uses (key info, extended balance, open, closed and queried orders, trades,
   fee volume, token, new order) from `testdata/published_examples.json`, copied from the OpenAPI
@@ -154,6 +173,14 @@ was being done (`Intent::Read`, `Validate`, `Write`):
 
 ## Limits, on purpose
 
+* **Conditional orders are shown without a price they cannot be edited at.** A stop-loss or
+  take-profit order (no limit) and a trailing stop are listed as an "other" order of their market
+  with the size and status, and no price: their trigger is relative or not what a ticket edits.
+  They can be cancelled. A stop-loss-limit or take-profit-limit shows its trigger and its limit.
+* **A fill that arrives only as `filled` has no fee from the stream.** Kraken sometimes sends
+  `filled` without a `trade` before it, and that frame carries only the USD equivalent of the fee,
+  which is not the fee in the quote asset. The order shows the fee Kraken last gave in full and is
+  corrected by the next read of the order.
 * **A margin order on the account is listed like a spot order.** The adapter trades spot only and
   never places a margin order, but `OpenOrders` also returns orders placed elsewhere with leverage
   (`descr.leverage` such as `5:1`). They are shown as ordinary open orders of their market, because

@@ -272,3 +272,85 @@ fn extreme_market_rules_never_panic_the_reader() {
     }
     assert!(seen > 100);
 }
+
+/// Shapes other clients recorded from the real REST API in 2025 and 2026 (written out by hand
+/// here, not copied): `reason` and `refid` as `null`, `aclass` in `descr` and in trades, no
+/// `time_in_force` on a market order, an order with a client id and a `null` `userref`, orders that
+/// trigger (`price` is the trigger and `price2` the limit), trailing stops whose prices are
+/// percentages, and a balance list with earning and tokenized variants.
+#[test]
+fn shapes_recorded_from_the_real_service_are_read() {
+    use super::mapping::balance_asset;
+    use super::wire::TradeDto;
+    use serde_json::json;
+    let order = |body: Value| -> Option<LiveOrder> {
+        let dto: OrderDto = serde_json::from_value(body).unwrap();
+        order_from("O1", &dto, &market)
+    };
+    let sold = order(json!({"refid": null, "userref": 0, "status": "closed", "reason": null,
+        "opentm": 1793816615.750875, "closetm": 1793816615.750875, "starttm": 0, "expiretm": 0,
+        "descr": {"pair": "USDCUSD", "aclass": "forex", "type": "sell", "ordertype": "market",
+            "price": "0", "price2": "0", "leverage": "none", "order": "sell 10.00000000 USDCUSD @ market",
+            "close": ""},
+        "vol": "10.00000000", "vol_exec": "10.00000000", "cost": "9.99800000", "fee": "0.01999600",
+        "price": "0.9998", "stopprice": "0.00000000", "limitprice": "0.00000000", "misc": "",
+        "oflags": "fciq", "trades": ["TXH2XG-5QPJ4-23ORQK"]}))
+    .unwrap();
+    assert_eq!(sold.status, OrderStatus::Filled);
+    assert_eq!(sold.filled_size, d("10"));
+    assert_eq!(sold.average_price, Some(d("0.9998")));
+    assert_eq!(sold.fees, d("0.019996"));
+    assert_eq!(sold.tif, None, "a market order has no time in force");
+
+    let with_id = order(
+        json!({"userref": null, "cl_ord_id": "123", "status": "open",
+        "opentm": 1705259439.563, "descr": {"pair": "ETHUSDT", "aclass": "forex", "type": "buy",
+            "ordertype": "limit", "price": "50.00000", "price2": "0"},
+        "vol": "0.20000000", "vol_exec": "0.00000000", "cost": "0.00000", "fee": "0.00000",
+        "price": "0.00000", "oflags": "fciq"}),
+    )
+    .unwrap();
+    assert_eq!(with_id.client_id.as_ref().map(|c| c.as_str()), Some("123"));
+
+    let stop = order(json!({"status": "open", "opentm": 1793816615.0, "misc": "",
+        "descr": {"pair": "USDCEUR", "type": "buy", "ordertype": "stop-loss-limit",
+            "price": "1.3403", "price2": "1.3500", "order": "buy 5.00000000 USDCEUR @ stop loss 1.3403 -> limit 1.3500"},
+        "vol": "5.00000000", "vol_exec": "0.00000000", "cost": "0.00000000", "fee": "0.00000000",
+        "price": "0.00000000", "stopprice": "0.00000000", "limitprice": "0.00000000"}))
+    .unwrap();
+    assert_eq!(stop.stop_price, Some(d("1.3403")), "the trigger is `price`");
+    assert_eq!(stop.limit_price, Some(d("1.35")), "the limit is `price2`");
+
+    let trailing = order(json!({"status": "open", "opentm": 1793816615.0,
+        "descr": {"pair": "USDCEUR", "type": "buy", "ordertype": "trailing-stop-limit",
+            "price": "+50.0000%", "price2": "+1.0000%"},
+        "vol": "5.00000000", "vol_exec": "0.00000000", "cost": "0.00000000", "fee": "0.00000000",
+        "price": "0.00000000", "stopprice": "1.34020000", "limitprice": "0.89350000"}))
+    .unwrap();
+    assert_eq!(trailing.limit_price, None, "a percentage is not a price");
+    assert_eq!(trailing.stop_price, None);
+
+    let trade: TradeDto = serde_json::from_value(json!({"ordertxid": "OX6CYI-EUPXR-OWAK3C",
+        "postxid": "TKH2SE-M7IF5-CFI7LT", "pair": "USDCUSD", "aclass": "forex", "time": 1793816615.750875,
+        "type": "sell", "ordertype": "market", "tradeordertype": "market", "price": "0.99980000",
+        "cost": "9.99800000", "fee": "0.01999600", "vol": "10.00000000", "margin": "0.00000000",
+        "leverage": "0", "misc": "", "trade_id": 24023521, "maker": false}))
+    .unwrap();
+    let fill = fill_from("TXH2XG-5QPJ4-23ORQK", &trade, &market).unwrap();
+    assert_eq!(
+        (fill.price, fill.size, fill.fee),
+        (d("0.9998"), d("10"), d("0.019996"))
+    );
+
+    for (key, spendable) in [
+        ("USDT", Some("USDT")),
+        ("XXBT", Some("BTC")),
+        ("XETH", Some("ETH")),
+        ("USDT.M", None),
+        ("AMBRx.T", None),
+        ("ETH.F", None),
+        ("DOT.S", None),
+    ] {
+        assert_eq!(balance_asset(key).as_deref(), spendable, "{key}");
+    }
+}
