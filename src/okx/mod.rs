@@ -8,11 +8,15 @@
 //! three and a signature, an HMAC-SHA256 of the request, in headers (see [`signer`]).
 //! `docs/okx.md` lists what was verified and what was inferred.
 
+#[cfg(test)]
+mod adapter_tests;
 mod api;
 mod connection;
 mod descriptor;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake;
+#[cfg(test)]
+mod leak_tests;
 mod mapping;
 mod orders;
 pub mod signer;

@@ -54,13 +54,21 @@ impl fmt::Debug for OkxSigner {
 }
 
 /// What the private WebSocket's login message carries.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Login {
     pub api_key: String,
     pub passphrase: String,
     /// Whole Unix seconds, as text.
     pub timestamp: String,
     pub sign: String,
+}
+
+impl fmt::Debug for Login {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Login")
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OkxSigner {

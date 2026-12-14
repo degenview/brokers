@@ -77,7 +77,7 @@ Nothing else is verified: no request with a real key was sent to OKX.
 | --- | --- | --- |
 | Account | `GET /account/config` | Permissions, account mode, uid. |
 | Balances | `GET /account/balance` | `availBal` available, `frozenBal` held. |
-| Markets | `GET /public/instruments?instType=SPOT` | Tick `tickSz`, step `lotSz`, minimum `minSz`. A market that is not `live`, or has a rule missing, is **not offered**. |
+| Markets | `GET /public/instruments?instType=SPOT` | Tick `tickSz`, step `lotSz`, minimum `minSz`. A market with a rule missing, or that is not an ordinary one (pre-market, rebase), is **not offered**; one that is not `live` is listed and says why it cannot be traded. |
 | Quote | `GET /market/ticker` | Best bid and ask, last. |
 | Fee schedule | `GET /account/trade-fee` | Sign flipped: OKX states a commission as negative. Cached ten minutes. |
 | Preview | estimates | OKX has **no test order and no preview**. Figures are worked out from the book and the fee schedule, and are estimates. |
