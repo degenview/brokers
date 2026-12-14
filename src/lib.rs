@@ -9,6 +9,7 @@
 //! * `coinbase` (feature `coinbase`) is the first adapter: Coinbase Advanced Trade, spot.
 //! * `binance` (feature `binance`): Binance spot, over its REST and WebSocket APIs.
 //! * `kraken` (feature `kraken`): Kraken spot, over its REST API and WebSocket v2.
+//! * `okx` (feature `okx`): OKX spot, over its v5 REST API and private WebSocket.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -33,6 +34,8 @@ pub mod binance;
 pub mod coinbase;
 #[cfg(feature = "kraken")]
 pub mod kraken;
+#[cfg(feature = "okx")]
+pub mod okx;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -66,7 +69,10 @@ mod guard_tests {
             if path.is_dir() {
                 if !with_adapters
                     && path.file_name().is_some_and(|name| {
-                        name == "coinbase" || name == "binance" || name == "kraken"
+                        name == "coinbase"
+                            || name == "binance"
+                            || name == "kraken"
+                            || name == "okx"
                     })
                 {
                     continue;
@@ -97,7 +103,7 @@ mod guard_tests {
                 continue;
             }
             let lower = text.to_lowercase();
-            for name in ["coinbase", "binance", "kraken"] {
+            for name in ["coinbase", "binance", "kraken", "okx"] {
                 assert!(
                     !lower.contains(name),
                     "{path} names `{name}`; broker-specific code belongs in that broker's module"

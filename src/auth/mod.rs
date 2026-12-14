@@ -16,6 +16,9 @@ pub struct RequestParts<'a> {
     /// The query string as it will be sent (percent-encoded, no leading `?`); empty when there is
     /// none. A signer that signs the query reads it here.
     pub query: &'a str,
+    /// The JSON body as it will be sent; empty when the request has none or carries its parameters
+    /// in the query or as a form. A signer that signs the body reads it here.
+    pub body: &'a str,
 }
 
 /// A form-encoded body together with the headers that authenticate it.

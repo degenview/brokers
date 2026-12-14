@@ -404,6 +404,7 @@ fn credentials_and_the_signer_print_nothing_secret() {
         host: "api.kraken.com",
         path: "/0/private/Balance",
         query: "",
+        body: "",
     };
     let signed = signer.sign_form(&parts, "").unwrap();
     let signature = signed.headers[1].1.clone();

@@ -15,6 +15,8 @@ pub fn all() -> Vec<&'static dyn Broker> {
         &crate::binance::Binance,
         #[cfg(feature = "kraken")]
         &crate::kraken::Kraken,
+        #[cfg(feature = "okx")]
+        &crate::okx::Okx,
     ]
 }
 
