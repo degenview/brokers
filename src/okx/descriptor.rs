@@ -38,11 +38,11 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
     display_name: "OKX",
     credential_fields: FIELDS,
     setup_steps: &[
-        "Sign in to okx.com and open Profile > API (Trading > API).",
+        "Sign in to okx.com and open Profile > API (Trading > API). Only accounts registered on the global okx.com work; accounts registered in the US or the EEA use other servers and are not supported.",
         "Create an API key for trading (not a demo key). Choose a passphrase and keep it: OKX asks for it with every request and cannot show it again.",
         "Tick Read. Tick Trade only if you want to place orders from DegenView.",
         "Do not tick Withdraw. DegenView never moves funds and does not need it.",
-        "Under IP access, link the key to this computer's public IP address. OKX then refuses the key anywhere else, and a key without an IP address expires after 14 days of not being used.",
+        "Under IP access, link the key to this computer's public IP address. OKX then refuses the key anywhere else; OKX may also delete a key that has no IP address after a period of not being used.",
         "Copy the API key, the secret key (shown once) and the passphrase into the fields below.",
     ],
     permission_note: "Read lets DegenView read balances and orders. Trade lets it place, change and cancel spot orders. Withdraw is never needed.",

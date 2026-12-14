@@ -739,4 +739,46 @@ mod tests {
         .unwrap();
         assert!(!after.restrictions.auction_mode);
     }
+
+    /// Rows of the public market list as OKX answered on 2026-12-14 (trimmed to the fields read),
+    /// including the markets with a lot of one coin, ten-decimal ticks and a billion-coin minimum.
+    #[test]
+    fn real_instruments_read_as_the_rules_they_state() {
+        let answer: Value =
+            serde_json::from_str(include_str!("testdata/public_instruments.json")).unwrap();
+        let now = 1_797_270_000_000;
+        let specs: Vec<ProductSpec> = answer["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let dto: InstrumentDto = serde_json::from_value(row.clone()).unwrap();
+                spec_from(&dto, now).unwrap_or_else(|| panic!("{} is offered", dto.inst_id))
+            })
+            .collect();
+        assert_eq!(specs.len(), 7);
+        let by = |id: &str| specs.iter().find(|s| s.id.as_str() == id).unwrap();
+        assert_eq!(by("BTC-USDT").price_increment, d("0.1"));
+        assert_eq!(by("BTC-USDT").base_min, d("0.00001"));
+        assert_eq!(by("PEPE-USDT").base_increment, Decimal::ONE);
+        assert_eq!(by("PEPE-USDT").base_min, d("100000"));
+        assert_eq!(by("PEPE-USDT").price_increment, d("0.0000000001"));
+        assert_eq!(by("BABYDOGE-USDT").base_min, d("1000000000"));
+        assert_eq!(by("AEON-USDT").base_increment, d("0.1"));
+        assert!(
+            specs
+                .iter()
+                .all(|s| s.restrictions == Restrictions::default())
+        );
+    }
+
+    #[test]
+    fn a_real_ticker_reads_as_a_quote() {
+        let answer: Value = serde_json::from_str(include_str!("testdata/ticker.json")).unwrap();
+        let ticker: super::super::wire::TickerDto =
+            serde_json::from_value(answer["data"][0].clone()).unwrap();
+        assert_eq!(parse_decimal(&ticker.bid_px), Some(d("46663")));
+        assert_eq!(parse_decimal(&ticker.ask_px), Some(d("46663.1")));
+        assert_eq!(parse_ms(&ticker.ts), 1_797_270_889_870);
+    }
 }
