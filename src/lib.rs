@@ -69,10 +69,7 @@ mod guard_tests {
             if path.is_dir() {
                 if !with_adapters
                     && path.file_name().is_some_and(|name| {
-                        name == "coinbase"
-                            || name == "binance"
-                            || name == "kraken"
-                            || name == "okx"
+                        name == "coinbase" || name == "binance" || name == "kraken" || name == "okx"
                     })
                 {
                     continue;

@@ -102,11 +102,7 @@ impl OkxSigner {
     }
 
     /// The four REST headers for a request made at `timestamp`.
-    fn rest_headers(
-        &self,
-        timestamp: &str,
-        request: &RequestParts<'_>,
-    ) -> Vec<(String, String)> {
+    fn rest_headers(&self, timestamp: &str, request: &RequestParts<'_>) -> Vec<(String, String)> {
         let path = if request.query.is_empty() {
             request.path.to_owned()
         } else {
@@ -165,17 +161,27 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
+/// A clock that stands still, for signatures that must be the same every run.
+#[cfg(test)]
+pub(super) struct FixedClock(pub i64);
+
+#[cfg(test)]
+impl Clock for FixedClock {
+    fn now_ms(&self) -> i64 {
+        self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::ManualClock;
 
     fn signer() -> OkxSigner {
         OkxSigner::new(
             "the-api-key",
             "the-secret-key",
             "the-passphrase",
-            Arc::new(ManualClock::new(1_607_418_537_715)),
+            Arc::new(FixedClock(1_607_418_537_715)),
         )
     }
 
@@ -214,6 +220,28 @@ mod tests {
         assert_eq!(
             get("OK-ACCESS-SIGN"),
             signer().sign("2020-12-08T09:08:57.715ZGET/api/v5/account/balance?ccy=BTC")
+        );
+    }
+
+    /// Signatures made by a second, independent implementation (Python's `hmac`, `hashlib` and
+    /// `base64`, written from the guide's sentence) over the three kinds of text this adapter
+    /// signs.
+    #[test]
+    fn signatures_agree_with_an_independent_implementation() {
+        let signer = signer();
+        assert_eq!(
+            signer.sign("2020-12-08T09:08:57.715ZGET/api/v5/account/balance?ccy=BTC"),
+            "c0lZtZv1pdY0YOBEArqOynCo7NcErCJwXu+OABO7ICQ="
+        );
+        assert_eq!(
+            signer.sign(
+                r#"2020-12-08T09:08:57.715ZPOST/api/v5/trade/order{"instId":"BTC-USDT","side":"buy"}"#
+            ),
+            "CaC3QvfLpIpdpMWw8xqamgO2ikRMgNBvRINRwJkt//s="
+        );
+        assert_eq!(
+            signer.login().sign,
+            "DxB6FYBE/KeNiTC/NeuvZ/19TsxaxXwHOsI69jr+B7E="
         );
     }
 
@@ -268,10 +296,7 @@ mod tests {
         assert_eq!(login.timestamp, "1607418537");
         assert_eq!(login.api_key, "the-api-key");
         assert_eq!(login.passphrase, "the-passphrase");
-        assert_eq!(
-            login.sign,
-            signer().sign("1607418537GET/users/self/verify")
-        );
+        assert_eq!(login.sign, signer().sign("1607418537GET/users/self/verify"));
     }
 
     #[test]
