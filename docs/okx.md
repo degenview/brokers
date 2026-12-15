@@ -35,9 +35,18 @@ treated as global. A key the host does not know is reported with a hint to check
 supported: a Turkish entity (the documentation names none), and demo-trading keys (a header
 `x-simulated-trading: 1`; a demo key is refused by the live host).
 
-**Not tested:** any key on the US or EEA host. The hosts and the equality of signing come from the
-documentation only; `account/config` fields such as `acctLv` may differ on those entities, and a
-first run there should be read-only.
+**Cross-checked (2026-12-15).** Five other clients use the same hosts, with the stream at the
+default port (443): ccxt (`okx`, `okxus` for the US, `myokx` for the EEA; one signing routine for
+all three), Nautilus Trader's OKX adapter (which documents that a key used on another region's
+host answers "API key doesn't exist"), OKX.Net, `okx-api` and passivbot. Keyless calls to each
+host: `GET /api/v5/public/time` and `public/instruments` answer 200 with the same shape; an
+unknown key on `account/config` answers HTTP 401 with `50119` on all three; an unknown key in the
+stream's login answers `60032` on all three. Both codes are in the adapter's "check the region"
+refusal.
+
+**Not tested:** any real key on the US or EEA host. That signing is the same comes from the
+documentation and from ccxt's code; `account/config` fields such as `acctLv` may differ on those
+entities (ccxt lists only spot for the US), and a first run there should be read-only.
 
 ## Verified
 

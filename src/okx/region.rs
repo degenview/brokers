@@ -105,6 +105,34 @@ mod tests {
         assert!(of(Some("GLOBAL")).is_err());
     }
 
+    /// The hosts as five independent projects write them (ccxt `okx`/`okxus`/`myokx`, Nautilus
+    /// Trader's OKX adapter, OKX.Net, `okx-api` and OKX's own documentation, read 2026-12-15): REST
+    /// on the entity's host, the private stream on `ws`, `wsus` or `wseea` at the default port.
+    /// A change here is a change of where a signed request goes, so it has to be deliberate.
+    #[test]
+    fn the_hosts_are_the_ones_okx_and_other_clients_use() {
+        for (region, rest, stream) in [
+            (
+                Region::Global,
+                "https://www.okx.com",
+                "wss://ws.okx.com/ws/v5/private",
+            ),
+            (
+                Region::Us,
+                "https://us.okx.com",
+                "wss://wsus.okx.com/ws/v5/private",
+            ),
+            (
+                Region::Eea,
+                "https://eea.okx.com",
+                "wss://wseea.okx.com/ws/v5/private",
+            ),
+        ] {
+            assert_eq!(region.base_url(), rest, "{region:?}");
+            assert_eq!(region.ws_url(), stream, "{region:?}");
+        }
+    }
+
     /// Each entity has its own REST and stream host, and a key is known to one entity only: two
     /// regions sharing a host would send one's key to the other.
     #[test]
