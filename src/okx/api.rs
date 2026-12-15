@@ -205,7 +205,7 @@ fn classify_kind(code: &str, msg: &str, write: bool) -> BrokerError {
         // Credentials.
         "50111" | "50119" | "60005" | "60032" | "50103" => BrokerError::new(
             ErrorKind::Auth,
-            "OKX does not know this API key. Check that it was copied whole, that it was made for a live account on okx.com (not a demo account, and not one registered in the US or the EEA, which use other servers) and that it still exists.",
+            "OKX does not know this API key. Check that it was copied whole, that it was made for a live account (not a demo account), that the account region chosen is the one the account was registered in (OKX runs a separate service for each, and a key works only on its own) and that it still exists.",
         ),
         "50113" | "60007" | "50106" => BrokerError::new(
             ErrorKind::Auth,

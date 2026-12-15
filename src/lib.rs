@@ -42,7 +42,8 @@ pub mod testing;
 
 pub use adapter::{
     AccountModel, Broker, ClientIdRules, Clock, Connection, CredentialField, Descriptor, Env,
-    FieldKind, MarketRef, ProductResolution, Session, StreamHandle, StreamTiming, SystemClock,
+    FieldChoice, FieldKind, MarketRef, ProductResolution, Session, StreamHandle, StreamTiming,
+    SystemClock,
 };
 pub use error::{BrokerError, ErrorKind, Result};
 pub use model::capabilities::{Capabilities, Tradability};

@@ -30,6 +30,19 @@ pub enum FieldKind {
     Pem,
     /// A base64 string.
     Base64,
+    /// One of a fixed list, such as the region an account was registered in. The first entry is
+    /// the default: a credential saved without a value for this field means the first entry, and
+    /// [`Descriptor::missing_fields`] never reports it.
+    Choice(&'static [FieldChoice]),
+}
+
+/// One entry of a [`FieldKind::Choice`] field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FieldChoice {
+    /// What is stored in the credential. Never shown.
+    pub value: &'static str,
+    /// What the interface shows.
+    pub label: &'static str,
 }
 
 /// One input of a broker's connect form.
@@ -96,6 +109,7 @@ impl Descriptor {
     pub fn missing_fields(&self, credentials: &Credentials) -> Vec<&'static str> {
         self.credential_fields
             .iter()
+            .filter(|field| !matches!(field.kind, FieldKind::Choice(_)))
             .filter(|field| {
                 credentials
                     .get(field.key)
