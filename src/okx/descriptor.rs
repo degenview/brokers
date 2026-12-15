@@ -1,6 +1,9 @@
 //! What the interface needs to know about OKX without naming it anywhere else.
 
-use crate::adapter::{AccountModel, ClientIdRules, CredentialField, Descriptor, FieldKind};
+use super::region;
+use crate::adapter::{
+    AccountModel, ClientIdRules, CredentialField, Descriptor, FieldChoice, FieldKind,
+};
 use crate::model::types::BrokerId;
 
 pub const ID: BrokerId = BrokerId::new("okx");
@@ -8,6 +11,23 @@ pub const ID: BrokerId = BrokerId::new("okx");
 pub const FIELD_API_KEY: &str = "api_key";
 pub const FIELD_SECRET_KEY: &str = "secret_key";
 pub const FIELD_PASSPHRASE: &str = "passphrase";
+pub const FIELD_REGION: &str = "region";
+
+/// Global first: it is the default, and what a key saved before the choice existed means.
+const REGIONS: &[FieldChoice] = &[
+    FieldChoice {
+        value: region::GLOBAL,
+        label: "Global (okx.com)",
+    },
+    FieldChoice {
+        value: region::US,
+        label: "United States and Australia (app.okx.com)",
+    },
+    FieldChoice {
+        value: region::EEA,
+        label: "European Economic Area (my.okx.com)",
+    },
+];
 
 const FIELDS: &[CredentialField] = &[
     CredentialField {
@@ -31,6 +51,13 @@ const FIELDS: &[CredentialField] = &[
         secret: true,
         kind: FieldKind::Text,
     },
+    CredentialField {
+        key: FIELD_REGION,
+        label: "Account region",
+        hint: "Where the account was registered",
+        secret: false,
+        kind: FieldKind::Choice(REGIONS),
+    },
 ];
 
 pub static DESCRIPTOR: Descriptor = Descriptor {
@@ -38,7 +65,7 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
     display_name: "OKX",
     credential_fields: FIELDS,
     setup_steps: &[
-        "Sign in to okx.com and open Profile > API (Trading > API). Only accounts registered on the global okx.com work; accounts registered in the US or the EEA use other servers and are not supported.",
+        "Sign in to OKX on the site your account was registered with (okx.com, app.okx.com for the US and Australia, or my.okx.com for the EEA) and open Profile > API (Trading > API). Choose the same region below: OKX runs a separate service for each, and a key works only on its own.",
         "Create an API key for trading (not a demo key). Choose a passphrase and keep it: OKX asks for it with every request and cannot show it again.",
         "Tick Read. Tick Trade only if you want to place orders from DegenView.",
         "Do not tick Withdraw. DegenView never moves funds and does not need it.",

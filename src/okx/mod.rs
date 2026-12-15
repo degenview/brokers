@@ -1,9 +1,9 @@
 //! OKX spot. The only module that names OKX.
 //!
-//! Base `https://www.okx.com` (REST, under `/api/v5`); the account stream is the private
-//! WebSocket at `wss://ws.okx.com/ws/v5/private`. This is OKX's spot market for accounts
-//! registered on okx.com: not margin, futures, swaps or options, and not the US (`us.okx.com`) or
-//! EEA (`eea.okx.com`) services, whose keys work only on their own hosts. Authentication is an API
+//! REST under `/api/v5` and the private account stream, on the host of the [`Region`] the
+//! credential names: `www.okx.com` (global, the default), `us.okx.com` or `eea.okx.com`. A key
+//! works only on the host of the entity its account was registered with. This is OKX's spot
+//! market: not margin, futures, swaps or options. Authentication is an API
 //! key, its secret key and the passphrase chosen with it: every private request carries all
 //! three and a signature, an HMAC-SHA256 of the request, in headers (see [`signer`]).
 //! `docs/okx.md` lists what was verified and what was inferred.
@@ -22,6 +22,7 @@ mod mapping;
 #[cfg(test)]
 mod network_tests;
 mod orders;
+mod region;
 pub mod signer;
 mod stream;
 mod wire;
@@ -32,10 +33,10 @@ use crate::model::types::ProductId;
 use crate::secret::Credentials;
 
 pub use connection::OkxConnection;
-pub use descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_PASSPHRASE, FIELD_SECRET_KEY, ID};
-
-/// The production API host (accounts registered on okx.com).
-pub(crate) const BASE_URL: &str = "https://www.okx.com";
+pub use descriptor::{
+    DESCRIPTOR, FIELD_API_KEY, FIELD_PASSPHRASE, FIELD_REGION, FIELD_SECRET_KEY, ID,
+};
+pub use region::Region;
 
 pub struct Okx;
 
@@ -115,12 +116,19 @@ mod tests {
     }
 
     #[test]
-    fn the_descriptor_is_real_money_with_three_secret_fields() {
+    fn the_descriptor_is_real_money_with_three_secret_fields_and_a_region() {
         assert!(DESCRIPTOR.real_money);
         // Until a read-only key has been run against it (docs/okx.md, "What could not be tested live").
         assert!(DESCRIPTOR.experimental);
-        assert_eq!(DESCRIPTOR.credential_fields.len(), 3);
-        assert!(DESCRIPTOR.credential_fields.iter().all(|f| f.secret));
+        // The key, the secret key and the passphrase are secret; the region is a choice.
+        assert_eq!(DESCRIPTOR.credential_fields.len(), 4);
+        let secret: Vec<&str> = DESCRIPTOR
+            .credential_fields
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(secret, [FIELD_API_KEY, FIELD_SECRET_KEY, FIELD_PASSPHRASE]);
         assert_eq!(DESCRIPTOR.client_id.max_len, 36);
         assert!(!DESCRIPTOR.client_id.idempotent);
         assert_eq!(DESCRIPTOR.market_source, "okx");

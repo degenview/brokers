@@ -17,12 +17,36 @@ with OKX. Only keyless calls were sent to the real service (2026-12-14, listed u
 
 ## Regions
 
-OKX runs separate services with separate keys: global (`www.okx.com`), US (`us.okx.com`) and EEA
-(`eea.okx.com`), and a Turkish one. A key works only on the host of the entity its account was
-registered with. **This adapter talks to the global host only.** An account registered in the US or
-the EEA cannot use it; the setup steps say so, and a key the global host does not know is reported
-with that hint (code `50119`). Demo-trading keys (a header `x-simulated-trading: 1`) are not
-supported either: a demo key is refused by the live host.
+OKX runs separate services with separate accounts and keys. The credential has a `region` field
+(`global`, `us`, `eea`; absent means `global`, so a key saved before the field existed still
+works), and the adapter talks to that entity's hosts:
+
+| Region | Sign-in | REST | Account stream |
+| --- | --- | --- | --- |
+| `global` | `okx.com` | `https://www.okx.com` | `wss://ws.okx.com/ws/v5/private` |
+| `us` (US and Australia) | `app.okx.com` | `https://us.okx.com` | `wss://wsus.okx.com/ws/v5/private` |
+| `eea` | `my.okx.com` | `https://eea.okx.com` | `wss://wseea.okx.com/ws/v5/private` |
+
+The hosts are those of OKX's own documentation for each entity (read 2026-12-15, the global, US
+and EEA pages of `docs-v5`). Signing and headers are the same for all three; the documentation
+states no difference. A value this version does not know is refused (`ErrorKind::Invalid`), never
+treated as global. A key the host does not know is reported with a hint to check the region (code
+`50119` and its relatives); the region is not a secret and is not scrubbed from messages. Not
+supported: a Turkish entity (the documentation names none), and demo-trading keys (a header
+`x-simulated-trading: 1`; a demo key is refused by the live host).
+
+**Cross-checked (2026-12-15).** Five other clients use the same hosts, with the stream at the
+default port (443): ccxt (`okx`, `okxus` for the US, `myokx` for the EEA; one signing routine for
+all three), Nautilus Trader's OKX adapter (which documents that a key used on another region's
+host answers "API key doesn't exist"), OKX.Net, `okx-api` and passivbot. Keyless calls to each
+host: `GET /api/v5/public/time` and `public/instruments` answer 200 with the same shape; an
+unknown key on `account/config` answers HTTP 401 with `50119` on all three; an unknown key in the
+stream's login answers `60032` on all three. Both codes are in the adapter's "check the region"
+refusal.
+
+**Not tested:** any real key on the US or EEA host. That signing is the same comes from the
+documentation and from ccxt's code; `account/config` fields such as `acctLv` may differ on those
+entities (ccxt lists only spot for the US), and a first run there should be read-only.
 
 ## Verified
 
@@ -182,7 +206,7 @@ reason in `data[0].sCode`; `Api` reads that first.
 * **Amend and the queue.** Whether an amend of a price keeps the queue place; whether `newSz` below
   the filled size ends the order as filled (the preview warns).
 * **Fee of a maker sale.** Whether the reported `fee` nets a rebate.
-* **Region errors.** Which code a real key gets on the wrong region's host.
+* **Region errors.** Which code a real key gets on the wrong region's host, and whether the US and EEA entities answer `account/config`, `account/balance` and the order endpoints as the global one does.
 * **Port 8443.** OKX announced the retirement of port 8443 for the public internet; the adapter uses
   the default port.
 

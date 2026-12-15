@@ -1,6 +1,7 @@
 //! OKX's account stream: the private WebSocket's `orders` channel.
 //!
-//! Host `wss://ws.okx.com/ws/v5/private`. The first message is a login, signed like a REST request
+//! Host `wss://ws.okx.com/ws/v5/private` (global; the US and EEA entities have their own, see
+//! [`super::Region`]). The first message is a login, signed like a REST request
 //! (see [`super::signer::OkxSigner::login`]); its answer is `{"event": "login", "code": "0"}`. A
 //! refusal is an `error` event and then the server closes the socket. Then one subscription to
 //! `{"channel": "orders", "instType": "SPOT"}`, answered by an `event: subscribe` acknowledgement,
@@ -31,8 +32,6 @@ use crate::model::events::{EventSink, StreamEvent};
 use crate::net::Network;
 use crate::scrub::Scrubber;
 use crate::ws::{self, Backoff, Health};
-
-pub(super) const WS_URL: &str = "wss://ws.okx.com/ws/v5/private";
 
 /// The longest reason that is shown for a dropped connection.
 const REASON_LIMIT: usize = 200;

@@ -5,13 +5,13 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::BASE_URL;
 use super::amends::Amends;
 use super::api::Api;
 use super::descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_PASSPHRASE, FIELD_SECRET_KEY, ID};
 use super::mapping::{spec_from, split_id};
+use super::region::Region;
 use super::signer::OkxSigner;
-use super::stream::{self, WS_URL};
+use super::stream;
 use super::wire::{
     BalanceDto, ConfigDto, FeeDto, InstrumentDto, ServerTime, TickerDto, parse_decimal, parse_ms,
 };
@@ -119,6 +119,7 @@ impl OkxConnection {
                 "Enter the API key, the secret key and the passphrase.",
             ));
         }
+        let region = Region::of(credentials)?;
         let key = credentials.get(FIELD_API_KEY).unwrap_or_default();
         let secret = credentials.get(FIELD_SECRET_KEY).unwrap_or_default();
         let passphrase = credentials.get(FIELD_PASSPHRASE).unwrap_or_default();
@@ -128,9 +129,14 @@ impl OkxConnection {
             passphrase,
             Arc::clone(&env.clock),
         ));
-        let secrets: Vec<String> = credentials.secret_values().map(str::to_owned).collect();
+        // The region is not a secret: scrubbing "global" would garble every message that says it.
+        let secrets: Vec<String> = [key, secret, passphrase]
+            .into_iter()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
         let http = HttpClient::new(
-            env.base_url().unwrap_or(BASE_URL),
+            env.base_url().unwrap_or(region.base_url()),
             Arc::clone(&signer) as Arc<dyn RequestSigner>,
             Scrubber::new(secrets.iter().map(String::as_str)),
             env.request_gap(DESCRIPTOR.min_request_gap_ms),
@@ -210,7 +216,7 @@ impl OkxConnection {
             amends: Arc::new(Amends::default()),
             session,
             clock: Arc::clone(&env.clock),
-            ws_url: env.ws_url().unwrap_or(WS_URL).to_owned(),
+            ws_url: env.ws_url().unwrap_or(region.ws_url()).to_owned(),
             timing: env.stream_timing,
             network: Arc::clone(env.network()),
             secrets,

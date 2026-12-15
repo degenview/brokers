@@ -600,3 +600,27 @@ fn fees_come_from_the_markets_fee_group() {
     assert_eq!(preview.order_total, None);
     assert_eq!(connection.fee_summary().unwrap().maker_rate, None);
 }
+
+#[test]
+fn a_region_this_version_does_not_know_is_refused_before_anything_is_sent() {
+    let exchange = OkxExchange::start();
+    let credentials = credentials().with(crate::okx::FIELD_REGION, "mars");
+    let error = Okx
+        .connect(&credentials, &exchange.env(Arc::new(SystemClock)))
+        .err()
+        .expect("an unknown region must not connect");
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(exchange.rest.posts_to_create(), 0);
+}
+
+#[test]
+fn every_region_connects_the_same_way_and_the_region_is_not_scrubbed_from_messages() {
+    for region in ["global", "us", "eea", ""] {
+        let exchange = OkxExchange::start();
+        let credentials = credentials().with(crate::okx::FIELD_REGION, region);
+        let connection = Okx
+            .connect(&credentials, &exchange.env(Arc::new(SystemClock)))
+            .unwrap_or_else(|e| panic!("{region:?}: {}", e.user_text));
+        assert!(connection.session().permissions.can_view, "{region:?}");
+    }
+}
