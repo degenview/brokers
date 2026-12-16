@@ -11,6 +11,8 @@
 //! * `kraken` (feature `kraken`): Kraken spot, over its REST API and WebSocket v2.
 //! * `okx` (feature `okx`): OKX spot, over its v5 REST API and private WebSocket.
 //! * `alpaca` (feature `alpaca`): Alpaca US stocks and ETFs (live and paper), over its Trading API.
+//! * `bitvavo` (feature `bitvavo`): Bitvavo spot (EUR and USDC markets), over its v2 REST API and
+//!   account WebSocket.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -33,6 +35,8 @@ pub mod ws;
 pub mod alpaca;
 #[cfg(feature = "binance")]
 pub mod binance;
+#[cfg(feature = "bitvavo")]
+pub mod bitvavo;
 #[cfg(feature = "coinbase")]
 pub mod coinbase;
 #[cfg(feature = "kraken")]
@@ -78,6 +82,7 @@ mod guard_tests {
                             || name == "kraken"
                             || name == "okx"
                             || name == "alpaca"
+                            || name == "bitvavo"
                     })
                 {
                     continue;
@@ -108,7 +113,7 @@ mod guard_tests {
                 continue;
             }
             let lower = text.to_lowercase();
-            for name in ["coinbase", "binance", "kraken", "okx", "alpaca"] {
+            for name in ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo"] {
                 assert!(
                     !lower.contains(name),
                     "{path} names `{name}`; broker-specific code belongs in that broker's module"
