@@ -238,10 +238,22 @@ impl Book {
         (notices, missing)
     }
 
-    /// Records a fill. `true` when it was new.
+    /// Records a fill. `true` when it was new, or when it taught the book a fee.
+    ///
+    /// A fill is kept by its id, and a repeat of it changes nothing, with one exception: a broker
+    /// may list an execution before it is settled, without its fee (the adapter reads that as no
+    /// fee), and the same fill read again later carries the fee. Fees are only ever charged, so
+    /// the larger fee is the later and the truer one, and it replaces the smaller. Everything else
+    /// about a repeat is ignored.
     pub fn apply_fill(&mut self, fill: LiveFill) -> bool {
         if !self.fill_ids.insert(fill.id.clone()) {
-            return false;
+            return match self.fills.iter_mut().find(|known| known.id == fill.id) {
+                Some(known) if fill.fee > known.fee => {
+                    known.fee = fill.fee;
+                    true
+                }
+                _ => false,
+            };
         }
         let at = self
             .fills
@@ -737,6 +749,38 @@ mod tests {
             book.apply_fill(fill(&format!("x{n}"), 100 + n as i64));
         }
         assert_eq!(book.fills().len(), KEEP_FILLS);
+    }
+
+    #[test]
+    fn a_fill_listed_before_its_fee_is_known_learns_it_and_never_loses_it() {
+        let mut book = Book::new();
+        let fill = |fee: &str, price: &str| LiveFill {
+            id: "t1".to_owned(),
+            order_id: OrderId::new("a"),
+            product: ProductId::new("BTC-EUR"),
+            side: Side::Buy,
+            price: d(price),
+            size: d("0.1"),
+            fee: d(fee),
+            liquidity: None,
+            time_ms: 10,
+        };
+        // Listed before it settled: no fee yet.
+        assert!(book.apply_fill(fill("0", "100")));
+        // The same execution read again, now settled: the fee is taught, and that is news.
+        assert!(book.apply_fill(fill("0.025", "100")), "the fee is news");
+        assert_eq!(book.fills().len(), 1, "still one fill");
+        assert_eq!(book.fills()[0].fee, d("0.025"));
+        // A repeat that says nothing new, or less, changes nothing (a fee is only ever charged).
+        assert!(!book.apply_fill(fill("0.025", "100")));
+        assert!(
+            !book.apply_fill(fill("0", "100")),
+            "a smaller fee is a stale read"
+        );
+        assert_eq!(book.fills()[0].fee, d("0.025"));
+        // Nothing else of a repeat is taken: the book does not rewrite what it was first told.
+        assert!(!book.apply_fill(fill("0.025", "999")));
+        assert_eq!(book.fills()[0].price, d("100"));
     }
 
     #[test]
