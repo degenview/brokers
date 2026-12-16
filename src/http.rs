@@ -1013,12 +1013,15 @@ mod tests {
     #[test]
     fn a_reset_time_in_the_text_is_believed_after_the_header_and_before_the_fallback() {
         fn after(text: &str) -> Option<i64> {
-            text.split_once("until ")?.1.trim_end_matches(['}', '"']).parse().ok()
+            text.split_once("until ")?
+                .1
+                .trim_end_matches(['}', '"'])
+                .parse()
+                .ok()
         }
         // No header: the body names 1_030_000 on a broker clock reading 1_000_000.
-        let server = MockServer::start(|_| {
-            Reply::json(429, r#"{"error":"blocked until 1030000"}"#)
-        });
+        let server =
+            MockServer::start(|_| Reply::json(429, r#"{"error":"blocked until 1030000"}"#));
         let http = client(&server)
             .with_reset_header("x-reset-at", 60_000, || 1_000_000)
             .with_reset_in_body(after);

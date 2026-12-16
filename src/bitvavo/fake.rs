@@ -1043,7 +1043,11 @@ fn serve_socket(stream: std::net::TcpStream, inner: &StreamInner) {
                             }
                         }
                         Some("subscribe") => {
-                            let refusal = inner.subscribe_error.lock().expect("subscribe_error").clone();
+                            let refusal = inner
+                                .subscribe_error
+                                .lock()
+                                .expect("subscribe_error")
+                                .clone();
                             let message = if let Some((code, text)) = refusal {
                                 json!({"action": "subscribe", "errorCode": code, "error": text})
                             } else if authorized {

@@ -254,13 +254,13 @@ pub fn status(text: &str, restatement: Option<&str>) -> (OrderStatus, Option<Str
 fn cancel_reason(status: &str) -> Option<String> {
     Some(
         match status {
-            "canceledIOC" => {
-                "Bitvavo cancelled what was left of the immediate-or-cancel order."
-            }
+            "canceledIOC" => "Bitvavo cancelled what was left of the immediate-or-cancel order.",
             "canceledFOK" => {
                 "Bitvavo cancelled the fill-or-kill order because it could not be filled in full."
             }
-            "canceledAuction" => "Bitvavo cancelled the order when the market went into an auction.",
+            "canceledAuction" => {
+                "Bitvavo cancelled the order when the market went into an auction."
+            }
             "canceledSelfTradePrevention" => {
                 "Bitvavo cancelled the order to stop it trading with another order of this account."
             }
@@ -899,8 +899,10 @@ mod tests {
     fn a_fee_in_the_base_asset_is_worth_its_price_in_the_quote_asset() {
         // 0.5 BTC bought for 2500 EUR (an average of 5000), fee 0.001 BTC: 5 EUR.
         let order = order_from(
-            &order_dto(json!({"orderType": "market", "amount": null, "amountQuote": "2500",
-                "price": null, "status": "filled", "feePaid": "0.001", "feeCurrency": "BTC"})),
+            &order_dto(
+                json!({"orderType": "market", "amount": null, "amountQuote": "2500",
+                "price": null, "status": "filled", "feePaid": "0.001", "feeCurrency": "BTC"}),
+            ),
             None,
         )
         .unwrap();
@@ -914,15 +916,20 @@ mod tests {
         assert_eq!(lower.fees, d("5.000"));
         // Nothing filled, so there is no price to convert with: not known, not made up.
         let nothing = order_from(
-            &order_dto(json!({"feePaid": "0.001", "feeCurrency": "BTC", "filledAmount": "0",
-                "filledAmountQuote": "0"})),
+            &order_dto(
+                json!({"feePaid": "0.001", "feeCurrency": "BTC", "filledAmount": "0",
+                "filledAmountQuote": "0"}),
+            ),
             None,
         )
         .unwrap();
         assert_eq!(nothing.fees, Decimal::ZERO);
         // The quote asset, and no currency at all, are taken as they are.
-        let euros = order_from(&order_dto(json!({"feePaid": "6.25", "feeCurrency": "EUR"})), None)
-            .unwrap();
+        let euros = order_from(
+            &order_dto(json!({"feePaid": "6.25", "feeCurrency": "EUR"})),
+            None,
+        )
+        .unwrap();
         assert_eq!(euros.fees, d("6.25"));
         let bare = order_from(&order_dto(json!({"feeCurrency": null})), None).unwrap();
         assert_eq!(bare.fees, d("6.25"));
