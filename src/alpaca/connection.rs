@@ -3,7 +3,8 @@
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use super::api::Api;
 use super::descriptor::{FIELD_KEY_ID, FIELD_SECRET_KEY};
@@ -58,6 +59,9 @@ pub struct AlpacaConnection {
     network: Arc<dyn Network>,
     secrets: Vec<String>,
     block: Option<TradeBlock>,
+    /// Tickers this connection has read from Alpaca as stocks or ETFs it lists: an order for one
+    /// of them does not ask again.
+    pub(super) listed: Mutex<HashSet<String>>,
 }
 
 pub(super) fn unreadable(what: &str) -> BrokerError {
@@ -76,6 +80,44 @@ pub(super) fn rows_of<T: DeserializeOwned>(value: Value) -> Vec<T> {
             .filter_map(|row| serde_json::from_value(row).ok())
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// A page of a listing as Alpaca sent it, and what could be read of it.
+///
+/// Whether a page is the last is a fact about what Alpaca sent, not about how many rows could be
+/// read: a full page with one odd row is still a full page, and the next one starts after the odd
+/// row too. So the length and the last id are taken from the raw rows.
+pub(super) struct RawPage<T> {
+    /// The rows that could be read, in order.
+    pub rows: Vec<T>,
+    /// How many rows Alpaca sent, readable or not.
+    pub sent: usize,
+    /// The `key` of the last row Alpaca sent, readable or not.
+    pub last_key: Option<String>,
+}
+
+/// Splits `value` (an array) into [`RawPage::rows`], skipping those that cannot be read, and the
+/// raw count and last `key` (`id`) that paging follows.
+pub(super) fn page_of<T: DeserializeOwned>(value: Value, key: &str) -> RawPage<T> {
+    let raw = match value {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
+    let sent = raw.len();
+    let last_key = raw
+        .last()
+        .and_then(|row| row.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let rows = raw
+        .into_iter()
+        .filter_map(|row| serde_json::from_value(row).ok())
+        .collect();
+    RawPage {
+        rows,
+        sent,
+        last_key,
     }
 }
 
@@ -189,6 +231,7 @@ impl AlpacaConnection {
             network: Arc::clone(env.network()),
             secrets,
             block,
+            listed: Mutex::new(HashSet::new()),
         })
     }
 

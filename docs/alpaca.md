@@ -154,8 +154,8 @@ Alpaca answers an error with an HTTP status and `{"code": 40410000, "message": "
 
 ## Limits, on purpose
 
-* **US stocks and ETFs only.** Crypto, options and OTC assets are not listed.
-* **Long only.** A sale is checked against the shares available in the preview, and is sent as `position_intent: sell_to_close`, which Alpaca refuses if it would open a short. Making a sale larger is checked against the free shares too.
+* **US stocks and ETFs only.** Crypto, options and OTC assets are not listed, and an order for anything that is not a listed stock or ETF (a crypto pair, a ticker Alpaca does not list as a stock) is refused before it is sent, whoever calls `place`.
+* **Long only.** A sale is checked against the shares available in the preview, and is sent as `position_intent: sell_to_close`, which Alpaca refuses if it would open a short. Making a sale larger is checked against the free shares too. A change of a sale (even of its price alone) is allowed only when Alpaca says the order is `sell_to_close`: a replacement keeps the order's intent, so a `sell_to_open` order placed elsewhere would still open a short when repriced. The intent is read from the order at the time of the preview and of the change (a paper account states it on every stock order, 2026-12-16).
 * **No extended-hours orders**, no brackets or OCO/OTO, no trailing stops, no good-till-date.
 * **Prices below one dollar** are quoted by Alpaca in finer steps than a cent. The market's rules
   carry one tick, so a limit price on such a stock is held to a cent.

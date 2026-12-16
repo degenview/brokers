@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use super::api::order_is_absent;
-use super::connection::{AlpacaConnection, object_of, rows_of};
+use super::connection::{AlpacaConnection, object_of, page_of};
 use super::mapping::{self, client_id_ok, fill_from, order_body, order_from};
 use super::wire::{ClockDto, FillDto, OrderDto, format_time_ms, opt_decimal};
 use crate::adapter::Connection;
@@ -200,6 +200,10 @@ impl AlpacaConnection {
             ));
         }
         let body = order_body(draft, client_id.as_str())?;
+        // Only a stock or ETF that Alpaca lists is traded here. The runtime checks the market
+        // before it asks, but this is the one door every order goes through: a caller that skips
+        // the runtime (a crypto pair, a ticker Alpaca does not list as a stock) is refused too.
+        self.require_listed_stock(&draft.product)?;
         let answer = self.api.place("/v2/orders", &body)?;
         // Alpaca answered "accepted"; from here a reply without the order's id still means it may
         // have acted.
@@ -218,6 +222,23 @@ impl AlpacaConnection {
             product: draft.product.clone(),
             side: draft.side,
         })
+    }
+
+    /// Refuses a ticker that Alpaca does not list as a stock or ETF. A ticker read as one stays
+    /// read for this connection, so an order does not wait for the same answer twice.
+    fn require_listed_stock(&self, product: &crate::model::types::ProductId) -> Result<()> {
+        if self
+            .listed
+            .lock()
+            .is_ok_and(|set| set.contains(product.as_str()))
+        {
+            return Ok(());
+        }
+        Connection::product(self, product)?;
+        if let Ok(mut set) = self.listed.lock() {
+            set.insert(product.as_str().to_owned());
+        }
+        Ok(())
     }
 
     pub(super) fn do_cancel(&self, orders: &[OrderId]) -> Result<Vec<CancelResult>> {
@@ -338,18 +359,12 @@ impl AlpacaConnection {
             if let Some(last) = &before {
                 query.push(("before_order_id", last));
             }
-            let rows = self.api.read("/v2/orders", &query)?;
             // A page is as long as Alpaca sent it, not as many rows as could be read: one odd
             // row must not end the list early.
-            let raw: &[Value] = rows.as_array().map_or(&[], Vec::as_slice);
-            let count = raw.len();
-            let before_next = raw
-                .last()
-                .and_then(|row| row.get("id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let page: Vec<OrderDto> = rows_of(rows);
-            for order in page.iter().filter_map(order_from) {
+            let page = page_of::<OrderDto>(self.api.read("/v2/orders", &query)?, "id");
+            let count = page.sent;
+            let before_next = page.last_key;
+            for order in page.rows.iter().filter_map(order_from) {
                 if !orders.iter().any(|o| o.id == order.id) {
                     orders.push(order);
                 }
@@ -364,13 +379,7 @@ impl AlpacaConnection {
                 .filter(|id| before.as_deref() != Some(id.as_str()));
             before = next;
             if before.is_none() {
-                return Err(BrokerError::new(
-                    ErrorKind::Transient,
-                    format!(
-                        "{} sent a full page of open orders that cannot be followed to the next.",
-                        self.env.label
-                    ),
-                ));
+                return Err(self.unfollowable("open orders"));
             }
         }
         // Better no list than one that quietly leaves orders out.
@@ -415,6 +424,17 @@ impl AlpacaConnection {
         }
     }
 
+    /// A full page of `what` whose last row names no id to continue from.
+    fn unfollowable(&self, what: &str) -> BrokerError {
+        BrokerError::new(
+            ErrorKind::Transient,
+            format!(
+                "{} sent a full page of {what} that cannot be followed to the next.",
+                self.env.label
+            ),
+        )
+    }
+
     pub(super) fn do_order_history(
         &self,
         filter: &HistoryFilter,
@@ -449,9 +469,11 @@ impl AlpacaConnection {
                 query.push(("until", until));
             }
         }
-        let rows = self.api.read("/v2/orders", &query)?;
-        let page: Vec<OrderDto> = rows_of(rows);
-        let count = page.len();
+        // The page is as long as Alpaca sent it, and the next one starts after the last row it
+        // sent, whether or not that row could be read: one odd row must not end the history.
+        let raw = page_of::<OrderDto>(self.api.read("/v2/orders", &query)?, "id");
+        let count = raw.sent;
+        let page = raw.rows;
         let items: Vec<LiveOrder> = page
             .iter()
             .filter_map(order_from)
@@ -474,11 +496,17 @@ impl AlpacaConnection {
                 .min()
                 .is_some_and(|oldest| oldest < start)
         });
-        let next_cursor = (count >= limit as usize && !past_start)
-            .then(|| page.last().map(|dto| dto.id.as_str()))
-            .flatten()
-            .filter(|id| mapping::is_order_id(id))
-            .map(|id| format!("{ORDER_CURSOR}{id}"));
+        let next_cursor = if count >= limit as usize && !past_start {
+            // A full page that cannot be followed would hide the rest: an error, never a shorter
+            // history.
+            let last = raw
+                .last_key
+                .filter(|id| mapping::is_order_id(id))
+                .ok_or_else(|| self.unfollowable("orders"))?;
+            Some(format!("{ORDER_CURSOR}{last}"))
+        } else {
+            None
+        };
         Ok(Page { items, next_cursor })
     }
 
@@ -512,14 +540,19 @@ impl AlpacaConnection {
         if let Some(token) = cursor.filter(|token| !token.is_empty()) {
             query.push(("page_token", token));
         }
-        let rows = self.api.read("/v2/account/activities/FILL", &query)?;
-        let page: Vec<FillDto> = rows_of(rows);
-        let count = page.len();
-        let next_cursor = (count >= limit as usize)
-            .then(|| page.last().map(|dto| dto.id.as_str()))
-            .flatten()
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
+        let raw = page_of::<FillDto>(self.api.read("/v2/account/activities/FILL", &query)?, "id");
+        let page = raw.rows;
+        // As for orders: the page is as long as Alpaca sent it, and the next starts after the
+        // last row it sent.
+        let next_cursor = if raw.sent >= limit as usize {
+            Some(
+                raw.last_key
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| self.unfollowable("fills"))?,
+            )
+        } else {
+            None
+        };
         let mut items: Vec<LiveFill> = page
             .iter()
             .filter_map(fill_from)
@@ -576,6 +609,14 @@ impl AlpacaConnection {
             .into_iter()
             .map(|issue| issue_problem(&issue))
             .collect();
+        if let Err(error) = self.require_closing_sale(order)
+            && error.kind == ErrorKind::Invalid
+        {
+            problems.push(Problem {
+                code: Some("OPENS_POSITION".to_owned()),
+                text: error.to_string(),
+            });
+        }
         if let Some(new_size) = change.size
             && let Err(error) = self.check_added_shares(order, new_size)
             && error.kind == ErrorKind::Invalid
@@ -625,6 +666,32 @@ impl AlpacaConnection {
         })
     }
 
+    /// Refuses a change to a sale that Alpaca does not say closes a position.
+    ///
+    /// A change replaces the order but keeps what it does to the position. An order placed
+    /// elsewhere, or by a client that did not say so, may be `sell_to_open`: a change that lets
+    /// it fill would open a short, which this interface does not offer, and it would not need
+    /// more shares to do it, so the check on added shares alone does not catch it. Alpaca's own
+    /// word is read now, not remembered: only `sell_to_close` is known to be closing.
+    fn require_closing_sale(&self, order: &LiveOrder) -> Result<()> {
+        if order.side != Side::Sell {
+            return Ok(());
+        }
+        let Some(path) = Self::order_path(&order.id) else {
+            return Ok(());
+        };
+        let value = self.api.read(&path, &[("nested", "false")])?;
+        let intent = object_of::<OrderDto>(value).and_then(|dto| dto.position_intent);
+        if intent.as_deref() == Some("sell_to_close") {
+            return Ok(());
+        }
+        Err(BrokerError::invalid(format!(
+            "{} does not say that this sale closes a position (it says {}). Changing it could open a short, which is not available here. Cancel it and place a new sale. Nothing was sent.",
+            self.env.label,
+            intent.as_deref().unwrap_or("nothing")
+        )))
+    }
+
     /// Refuses a sale made larger than the account's free shares can cover.
     fn check_added_shares(&self, order: &LiveOrder, new_size: Decimal) -> Result<()> {
         let Some(OrderSize::Base(current)) = order.size else {
@@ -663,8 +730,9 @@ impl AlpacaConnection {
             return Err(BrokerError::invalid("This order has no size to change."));
         };
         let size = change.size.unwrap_or(current_size);
-        // A larger sale must still close a position: the shares it adds have to be free, or the
-        // extra would open a short.
+        // A sale must still close a position: it is one Alpaca says closes, and a larger one has
+        // free shares for the extra, or it would open a short.
+        self.require_closing_sale(order)?;
         self.check_added_shares(order, size)?;
         let price = change.price.or(order.limit_price);
         let stop = change.stop_price.or(order.stop_price);

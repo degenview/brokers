@@ -175,6 +175,9 @@ pub struct OrderDto {
     #[serde(rename = "type")]
     pub kind: String,
     pub order_class: Option<String>,
+    /// Whether the order opens or closes a position (`sell_to_close`, `buy_to_open`, ...).
+    /// Alpaca states it on every stock order (read from a paper account).
+    pub position_intent: Option<String>,
     /// The order that replaced this one (its status is then `replaced`).
     pub replaced_by: Option<String>,
     pub status: String,
