@@ -31,6 +31,28 @@ pub const NO_SUCH_ORDER: &str = "240";
 pub const BLOCK_MS: u64 = 60_000;
 /// Bitvavo's header with the time its allowance comes back, in Unix milliseconds.
 pub const RESET_HEADER: &str = "bitvavo-ratelimit-resetat";
+/// Bitvavo's "the order does not exist or is no longer active" on a request to update or cancel:
+/// not in the documentation's table, but what ccxt reports for a cancel or an edit of an order that
+/// has already finished (code 233, "Order must be active (status new or partiallyFilled)").
+pub const NOT_ACTIVE: &str = "233";
+/// Bitvavo's codes for a rate limit: 105 is documented (the key or address is blocked until the
+/// time in the reset header); 103 and 104 (too many new orders) are named by ccxt and not
+/// documented, and their HTTP status is not known, so the code decides.
+const RATE_LIMIT_CODES: [&str; 3] = ["103", "104", "105"];
+
+/// The time, in Unix milliseconds, that the text of a rate-limit error says the block ends: Bitvavo
+/// words code 105 as "... The ban expires at 1547630430679." (the Python and Node SDKs read it
+/// from there too).
+pub fn ban_expiry(text: &str) -> Option<i64> {
+    let (_, after) = text.split_once("expires at ")?;
+    let digits: String = after
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    // A Unix time in milliseconds has 13 digits; anything much shorter is not one.
+    (digits.len() >= 12).then(|| digits.parse().ok()).flatten()
+}
 /// How old the measured difference between this computer's clock and Bitvavo's may be before it
 /// is measured again, in milliseconds. Clocks are stepped by time sync, sleep and wake.
 const CLOCK_FRESH_MS: i64 = 5 * 60 * 1000;
@@ -74,6 +96,7 @@ impl Api {
     pub fn client(http: HttpClient, signer: &Arc<BitvavoSigner>) -> HttpClient {
         let clock = Arc::clone(signer);
         http.with_reset_header(RESET_HEADER, BLOCK_MS, move || clock.server_now_ms())
+            .with_reset_in_body(ban_expiry)
     }
 
     /// Measures how far this computer's clock is from Bitvavo's (the middle of the exchange
@@ -225,6 +248,32 @@ impl Api {
                 .unwrap_or_else(|| echo(message))
         };
         let refined = match (error.kind, status) {
+            // A rate limit, whatever status carried it. The wait is the time Bitvavo's reset
+            // header gave (the shared client has made it the wait), else the time its text names,
+            // else a minute.
+            (kind, _) if RATE_LIMIT_CODES.contains(&code_text) => {
+                let wait = match kind {
+                    ErrorKind::RateLimited {
+                        retry_after_ms: Some(wait),
+                    } => wait,
+                    _ => ban_expiry(&message)
+                        .map(|at| {
+                            u64::try_from(at.saturating_sub(self.signer.server_now_ms()))
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(BLOCK_MS),
+                };
+                BrokerError::new(
+                    ErrorKind::RateLimited {
+                        retry_after_ms: Some(wait),
+                    },
+                    if code_text == "105" {
+                        "Bitvavo is rate limiting this key (1000 points a minute). Requests wait until it allows them again."
+                    } else {
+                        "Bitvavo is limiting how fast orders may be made. Requests wait until it allows them again."
+                    },
+                )
+            }
             (ErrorKind::Auth, _) => Self::auth(""),
             // 403: a key problem (3xx) or a permission.
             (ErrorKind::Permission, _) => match code_text {
@@ -255,6 +304,14 @@ impl Api {
                     format!("Bitvavo does not let this key do that: {}.", echo(&message)),
                 ),
             },
+            // An update or a cancel of an order that is not active (finished, or cancelled a
+            // moment ago): the same answer as 240, whatever status carried it.
+            (_, _) if matches!(op, Op::Cancel | Op::Change) && code_text == NOT_ACTIVE => {
+                BrokerError::new(
+                    ErrorKind::NotFound,
+                    "Bitvavo has no such open order.".to_owned(),
+                )
+            }
             // A 404 on a request about an order says the order is not there when it carries
             // Bitvavo's code; without it it says nothing either way.
             (ErrorKind::NotFound, _) if op.writes() => match code_text {
@@ -341,7 +398,8 @@ fn echo(message: &str) -> String {
 
 /// Whether Bitvavo itself said the order does not exist.
 pub fn order_is_absent(error: &BrokerError) -> bool {
-    error.kind == ErrorKind::NotFound && error.code.as_deref() == Some(NO_SUCH_ORDER)
+    error.kind == ErrorKind::NotFound
+        && matches!(error.code.as_deref(), Some(NO_SUCH_ORDER | NOT_ACTIVE))
 }
 
 #[cfg(test)]
@@ -531,5 +589,79 @@ mod tests {
         let leaked = refined(400, "205", "bad the-secret-value here", Op::Place);
         assert!(!leaked.to_string().contains("the-secret-value"));
         assert!(!leaked.detail.contains("the-secret-value"));
+    }
+
+    #[test]
+    fn a_cancel_or_an_edit_of_an_order_that_is_not_active_is_the_same_answer_as_240() {
+        // ccxt reports 233 "Order must be active (status new or partiallyFilled) to allow
+        // updating/cancelling" for an order that has just filled or been cancelled; Bitvavo's table
+        // does not list it, and which status carries it is not known, so the code decides.
+        for status in [400_u16, 404, 409] {
+            for op in [Op::Cancel, Op::Change] {
+                let error = refined(status, NOT_ACTIVE, "Order must be active", op);
+                assert_eq!(error.kind, ErrorKind::NotFound, "{status} {op:?}");
+                assert!(order_is_absent(&error), "{status} {op:?}: {error:?}");
+                assert_eq!(error.code.as_deref(), Some("233"));
+            }
+        }
+        // The same code on a request to make an order is no such thing.
+        let placed = refined(400, NOT_ACTIVE, "Order must be active", Op::Place);
+        assert_eq!(placed.kind, ErrorKind::Rejected);
+        assert!(!order_is_absent(&placed));
+        // 240 is as it was.
+        assert!(order_is_absent(&refined(
+            404,
+            NO_SUCH_ORDER,
+            "gone",
+            Op::Change
+        )));
+    }
+
+    #[test]
+    fn the_rate_limit_codes_are_rate_limits_whatever_status_carried_them() {
+        // 105 is documented with 429; 103 and 104 (too many new orders) only by ccxt, with no
+        // status known.
+        for (status, code) in [(429_u16, "105"), (400, "103"), (400, "104"), (403, "104")] {
+            for op in [Op::Read, Op::Place] {
+                let error = refined(status, code, "limited", op);
+                assert!(
+                    matches!(
+                        error.kind,
+                        ErrorKind::RateLimited {
+                            retry_after_ms: Some(60_000)
+                        }
+                    ),
+                    "{status} {code} {op:?}: {error:?}"
+                );
+                assert_eq!(error.code.as_deref(), Some(code));
+            }
+        }
+        assert!(
+            refined(400, "104", "limited", Op::Place)
+                .to_string()
+                .contains("orders")
+        );
+    }
+
+    #[test]
+    fn a_block_whose_header_is_missing_ends_when_its_text_says() {
+        let text = "Your IP or API key has been banned for not respecting the rate limit. The ban expires at 1547630430679.";
+        assert_eq!(ban_expiry(text), Some(1_547_630_430_679));
+        assert_eq!(ban_expiry("The ban expires at soon."), None);
+        assert_eq!(ban_expiry("expires at 12"), None, "not a Unix time in ms");
+        assert_eq!(ban_expiry("nothing to see"), None);
+        // On a status the shared client did not make a rate limit of, the text gives the wait,
+        // measured on Bitvavo's clock (the signer's, here the local one).
+        let signer_now = api().signer.server_now_ms();
+        let at = signer_now + 20_000;
+        let message = format!("The ban expires at {at}.");
+        let error = refined(400, "105", &message, Op::Read);
+        let ErrorKind::RateLimited {
+            retry_after_ms: Some(wait),
+        } = error.kind
+        else {
+            panic!("{error:?}");
+        };
+        assert!((15_000..=20_000).contains(&wait), "{wait}");
     }
 }
