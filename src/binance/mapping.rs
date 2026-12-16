@@ -60,6 +60,9 @@ fn tif_text(tif: TimeInForce) -> Result<&'static str> {
         TimeInForce::GoodTilDate(_) => Err(BrokerError::unsupported(
             "Binance has no good-till-date orders.",
         )),
+        TimeInForce::Day => Err(BrokerError::unsupported(
+            "Binance has no day orders: they last until cancelled.",
+        )),
     }
 }
 

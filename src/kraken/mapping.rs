@@ -239,6 +239,9 @@ fn tif_text(tif: TimeInForce) -> Result<Option<&'static str>> {
         TimeInForce::GoodTilDate(_) => Err(BrokerError::unsupported(
             "Good-til-date orders are not available for Kraken here.",
         )),
+        TimeInForce::Day => Err(BrokerError::unsupported(
+            "Day orders are not available for Kraken: they last until cancelled.",
+        )),
     }
 }
 

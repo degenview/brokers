@@ -10,6 +10,7 @@
 //! * `binance` (feature `binance`): Binance spot, over its REST and WebSocket APIs.
 //! * `kraken` (feature `kraken`): Kraken spot, over its REST API and WebSocket v2.
 //! * `okx` (feature `okx`): OKX spot, over its v5 REST API and private WebSocket.
+//! * `alpaca` (feature `alpaca`): Alpaca US stocks and ETFs (live and paper), over its Trading API.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -28,6 +29,8 @@ pub mod secret;
 pub mod submit;
 pub mod ws;
 
+#[cfg(feature = "alpaca")]
+pub mod alpaca;
 #[cfg(feature = "binance")]
 pub mod binance;
 #[cfg(feature = "coinbase")]
@@ -70,7 +73,11 @@ mod guard_tests {
             if path.is_dir() {
                 if !with_adapters
                     && path.file_name().is_some_and(|name| {
-                        name == "coinbase" || name == "binance" || name == "kraken" || name == "okx"
+                        name == "coinbase"
+                            || name == "binance"
+                            || name == "kraken"
+                            || name == "okx"
+                            || name == "alpaca"
                     })
                 {
                     continue;
@@ -101,13 +108,27 @@ mod guard_tests {
                 continue;
             }
             let lower = text.to_lowercase();
-            for name in ["coinbase", "binance", "kraken", "okx"] {
+            for name in ["coinbase", "binance", "kraken", "okx", "alpaca"] {
                 assert!(
                     !lower.contains(name),
                     "{path} names `{name}`; broker-specific code belongs in that broker's module"
                 );
             }
         }
+    }
+
+    /// crates.io refuses a crate with more than five keywords (it answered 400 when 0.5.0 was
+    /// published), and refuses it at publish time, after the release is cut.
+    #[test]
+    fn the_manifest_has_at_most_five_keywords() {
+        let manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .expect("read the manifest");
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with("keywords"))
+            .expect("the manifest lists keywords");
+        let count = line.matches('"').count() / 2;
+        assert!((1..=5).contains(&count), "{count} keywords: {line}");
     }
 
     /// Every connection is made through [`crate::net::Network`], so a proxy setting reaches all of

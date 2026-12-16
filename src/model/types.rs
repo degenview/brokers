@@ -135,6 +135,9 @@ impl OrderSize {
 /// How long an order stays working.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TimeInForce {
+    /// Until the end of the trading session in which it is placed (a stock exchange's day). An
+    /// order placed while the market is shut waits for the next session.
+    Day,
     GoodTilCancelled,
     /// Until this instant (milliseconds since the Unix epoch).
     GoodTilDate(i64),
@@ -145,6 +148,7 @@ pub enum TimeInForce {
 impl TimeInForce {
     pub fn kind(self) -> TifKind {
         match self {
+            Self::Day => TifKind::Day,
             Self::GoodTilCancelled => TifKind::GoodTilCancelled,
             Self::GoodTilDate(_) => TifKind::GoodTilDate,
             Self::ImmediateOrCancel => TifKind::ImmediateOrCancel,
@@ -156,6 +160,7 @@ impl TimeInForce {
 /// [`TimeInForce`] without its payload, for capability lists.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum TifKind {
+    Day,
     GoodTilCancelled,
     GoodTilDate,
     ImmediateOrCancel,
@@ -340,7 +345,17 @@ pub struct LiveOrder {
     pub stop_triggered: bool,
 }
 
+/// The [`LiveOrder::reason`] of an order that ended because the broker replaced it with another
+/// (an edit made by cancelling and re-creating atomically). It is not a cancellation the user
+/// asked for, so it raises no "cancelled" notice.
+pub const REPLACED_REASON: &str = "Replaced by an edit.";
+
 impl LiveOrder {
+    /// Whether this order ended by being replaced under a new id (see [`REPLACED_REASON`]).
+    pub fn was_replaced(&self) -> bool {
+        self.reason.as_deref() == Some(REPLACED_REASON)
+    }
+
     /// Base amount still to fill, when the order was sized in base. A quote-sized order has no
     /// remaining base until it has filled, so it is `None`.
     pub fn remaining_base(&self) -> Option<Decimal> {

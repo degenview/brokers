@@ -365,6 +365,18 @@ impl HttpClient {
         self.once("POST", path, &[], Payload::Json(body), true)
     }
 
+    /// A signed PATCH with a JSON body that **changes state**. Never retried; every failure to
+    /// complete it is reported as [`HttpClient::post`] reports it.
+    pub fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        self.once("PATCH", path, &[], Payload::Json(body), true)
+    }
+
+    /// A signed DELETE that **changes state**, with no body. Never retried; every failure to
+    /// complete it is reported as [`HttpClient::post`] reports it. A 204 is `Value::Null`.
+    pub fn delete(&self, path: &str) -> Result<Value> {
+        self.once("DELETE", path, &[], Payload::None, true)
+    }
+
     fn once(
         &self,
         method: &str,
@@ -431,10 +443,10 @@ impl HttpClient {
                 request.call()
             }
             _ => {
-                let mut request = if method == "PUT" {
-                    agent.put(&url)
-                } else {
-                    agent.post(&url)
+                let mut request = match method {
+                    "PUT" => agent.put(&url),
+                    "PATCH" => agent.patch(&url),
+                    _ => agent.post(&url),
                 }
                 .header("Accept", "application/json");
                 for (name, value) in &headers {
@@ -474,6 +486,11 @@ impl HttpClient {
         };
 
         if (200..300).contains(&status) {
+            // 204 No Content (as a cancel is answered) carries no JSON, and that is not an
+            // unreadable reply. A 200 with nothing in it still is: it was meant to say something.
+            if status == 204 && text.trim().is_empty() {
+                return Ok(Value::Null);
+            }
             return serde_json::from_str(&text).map_err(|_| {
                 let detail = self.detail(method, path, status, "body is not JSON");
                 if write {

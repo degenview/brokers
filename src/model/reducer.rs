@@ -176,6 +176,8 @@ impl Book {
             }
             let terminal = match incoming.status {
                 OrderStatus::Filled => Some(NoticeKind::Filled),
+                // An order replaced by an edit is followed by its successor, not by a cancellation.
+                OrderStatus::Cancelled if incoming.was_replaced() => None,
                 OrderStatus::Cancelled => Some(NoticeKind::Cancelled),
                 OrderStatus::Failed => Some(NoticeKind::Rejected),
                 OrderStatus::Expired => Some(NoticeKind::Expired),
@@ -439,6 +441,21 @@ mod tests {
             book.get(&OrderId::new("a")).unwrap().status,
             OrderStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn an_order_replaced_by_an_edit_ends_without_a_cancelled_notice() {
+        let mut book = Book::new();
+        book.apply_order(order("a", OrderStatus::Open, "0"), Source::Stream);
+        let mut replaced = order("a", OrderStatus::Cancelled, "0");
+        replaced.reason = Some(crate::model::types::REPLACED_REASON.to_owned());
+        let applied = book.apply_order(replaced, Source::Stream);
+        assert!(applied.changed, "the order is shown as ended");
+        assert!(applied.notices.is_empty(), "{:?}", kinds(&applied));
+        // A cancellation that was not a replacement still says so.
+        book.apply_order(order("b", OrderStatus::Open, "0"), Source::Stream);
+        let cancelled = book.apply_order(order("b", OrderStatus::Cancelled, "0"), Source::Stream);
+        assert_eq!(kinds(&cancelled), [NoticeKind::Cancelled]);
     }
 
     #[test]
