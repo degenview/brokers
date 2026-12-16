@@ -1,6 +1,6 @@
 [package]
 name = "degenview-brokers"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot and Alpaca (US stocks and ETFs)."
