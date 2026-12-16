@@ -53,5 +53,9 @@ getrandom = "0.4.3"
 name = "mock_exchange"
 required-features = ["testing"]
 
+[[example]]
+name = "bitvavo_mock"
+required-features = ["testing", "bitvavo"]
+
 [lints.rust]
 unsafe_code = "forbid"
