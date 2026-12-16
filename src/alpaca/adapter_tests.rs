@@ -941,6 +941,18 @@ fn a_sale_is_sent_as_closing_only_and_cannot_be_made_larger_than_the_free_shares
 /// the runtime goes on to the order that replaced it, which it would otherwise never have loaded.
 #[test]
 fn a_lost_answer_to_an_edit_still_brings_in_the_order_that_replaced_it() {
+    a_lost_answer_to_an_edit(None);
+}
+
+/// The same, when the read that says what replaced the order fails twice over (once for each way
+/// the runtime comes to read the old order, a read being tried three times): the lookup stays
+/// pending and is made again, since the replacement (already filled) is on no list of open orders.
+#[test]
+fn a_failed_lookup_of_the_replacement_is_made_again() {
+    a_lost_answer_to_an_edit(Some(8));
+}
+
+fn a_lost_answer_to_an_edit(fail_replaced_lookups_through: Option<u32>) {
     use crate::adapter::Env;
     use crate::model::orders::EditPreview;
     use crate::model::pending::MemoryJournal;
@@ -1008,6 +1020,7 @@ fn a_lost_answer_to_an_edit_still_brings_in_the_order_that_replaced_it() {
     rest(&exchange).with_state(|s| {
         s.status_after_replace = Some(500);
         s.fill_replacement = true;
+        s.fail_replaced_lookups_through = fail_replaced_lookups_through;
     });
     let base = preview.base.expect("the order it was worked out for");
     let error = runtime
@@ -1023,4 +1036,139 @@ fn a_lost_answer_to_an_edit_still_brings_in_the_order_that_replaced_it() {
         })
     });
     runtime.stop();
+}
+
+/// A sale that Alpaca does not say closes a position cannot be changed: the change would keep what
+/// it does to the position, and a price alone (no added shares) is enough to make it fill.
+#[test]
+fn a_sale_that_opens_a_position_cannot_be_changed_but_a_closing_one_can() {
+    let exchange = AlpacaExchange::start(false);
+    let connection = connect(&exchange);
+    let sell = limit(
+        MARKET,
+        Side::Sell,
+        "2",
+        "950.00",
+        TimeInForce::GoodTilCancelled,
+    );
+    let id = place(connection.as_ref(), &sell, "intent-1");
+    rest(&exchange).set_order(id.as_str(), "OPEN", "0");
+    let reprice = OrderChange {
+        price: Some(d("940.00")),
+        size: None,
+        stop_price: None,
+    };
+    for intent in [Some("sell_to_open"), None] {
+        rest(&exchange).with_state(|s| {
+            s.orders[0].position_intent = intent.map(str::to_owned);
+            s.patch_bodies.clear();
+        });
+        let order = connection.order(&id).unwrap();
+        let error = connection.amend(&order, &reprice).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{intent:?}");
+        assert!(error.to_string().contains("short"), "{error}");
+        assert!(
+            rest(&exchange).with_state(|s| s.patch_bodies.is_empty()),
+            "nothing is sent for {intent:?}"
+        );
+        let preview = connection.preview_edit(&order, &reprice).unwrap();
+        assert!(!preview.is_acceptable(), "{intent:?}");
+        assert!(
+            preview
+                .problems
+                .iter()
+                .any(|p| p.code.as_deref() == Some("OPENS_POSITION"))
+        );
+    }
+    rest(&exchange).with_state(|s| s.orders[0].position_intent = Some("sell_to_close".to_owned()));
+    let order = connection.order(&id).unwrap();
+    assert!(
+        connection
+            .preview_edit(&order, &reprice)
+            .unwrap()
+            .is_acceptable()
+    );
+    assert!(matches!(
+        connection.amend(&order, &reprice).unwrap(),
+        EditOutcome::ReplacedAtomically(_)
+    ));
+}
+
+/// One row Alpaca sent that cannot be read does not make a full page look like the last one.
+#[test]
+fn one_unreadable_row_on_a_full_page_does_not_cut_the_order_history_short() {
+    let exchange = AlpacaExchange::start(false);
+    let connection = connect(&exchange);
+    let ids: Vec<OrderId> = (0..3)
+        .map(|n| place(connection.as_ref(), &exchange.draft(), &format!("hist-{n}")))
+        .collect();
+    // Newest first, two to a page: the first page is the third and second orders.
+    rest(&exchange).with_state(|s| s.unreadable.push(ids[1].as_str().to_owned()));
+    let filter = HistoryFilter {
+        limit: 2,
+        ..HistoryFilter::default()
+    };
+    let first = connection.order_history(&filter, None).unwrap();
+    assert_eq!(first.items.len(), 1, "one of the two rows is unreadable");
+    let cursor = first.next_cursor.expect("the page was full: there is more");
+    let second = connection.order_history(&filter, Some(&cursor)).unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].id, ids[0]);
+    assert!(second.next_cursor.is_none());
+}
+
+/// The same for fills.
+#[test]
+fn one_unreadable_row_on_a_full_page_does_not_cut_the_fills_short() {
+    let exchange = AlpacaExchange::start(false);
+    let connection = connect(&exchange);
+    let a = place(connection.as_ref(), &exchange.draft(), "fill-a");
+    let b = place(connection.as_ref(), &exchange.draft(), "fill-b");
+    let c = place(connection.as_ref(), &exchange.draft(), "fill-c");
+    for (n, id) in [&a, &b, &c].into_iter().enumerate() {
+        std::thread::sleep(Duration::from_millis(5 + n as u64));
+        exchange.change_order(id.as_str(), "FILLED", "0.001", false);
+    }
+    // Newest first, two to a page: the second row of the first page cannot be read.
+    let second_row = rest(&exchange).with_state(|s| {
+        let mut fills = s.fills.clone();
+        fills.sort_by_key(|f| std::cmp::Reverse(f.time_ms));
+        fills[1].id.clone()
+    });
+    rest(&exchange).with_state(|s| s.unreadable_fills.push(second_row));
+    let filter = FillFilter {
+        limit: 2,
+        ..FillFilter::default()
+    };
+    let first = connection.fills(&filter, None).unwrap();
+    assert_eq!(first.items.len(), 1);
+    let cursor = first.next_cursor.expect("the page was full: there is more");
+    let second = connection.fills(&filter, Some(&cursor)).unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert!(second.next_cursor.is_none());
+}
+
+/// Whatever calls `place` directly, only a stock or ETF is sent: a crypto pair, or a ticker Alpaca
+/// does not list as a stock, reaches no request.
+#[test]
+fn an_order_for_anything_but_a_listed_stock_is_not_sent() {
+    let exchange = AlpacaExchange::start(false);
+    let connection = connect(&exchange);
+    for symbol in ["BTC/USD", "BTCUSD", "aapl"] {
+        let draft = limit(
+            symbol,
+            Side::Buy,
+            "1",
+            "900.00",
+            TimeInForce::GoodTilCancelled,
+        );
+        let error = connection
+            .place(&draft, &ClientOrderId::new("direct-1"))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{symbol}: {error}");
+        assert!(
+            rest(&exchange).with_state(|s| s.order_bodies.is_empty()),
+            "{symbol} reached the exchange"
+        );
+    }
 }

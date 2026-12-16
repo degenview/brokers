@@ -120,6 +120,14 @@ fn check_fractional(size: Decimal, tif: TimeInForce) -> Result<()> {
 /// money may have, and the one a whole-share market order uses by default). Extended-hours
 /// trading, brackets and trailing stops are not offered, so none of their fields are sent.
 pub fn order_body(draft: &OrderDraft, client_id: &str) -> Result<Value> {
+    // Stocks and ETFs only, spelt as Alpaca spells them: a crypto pair (`BTC/USD`) or another
+    // spelling of a ticker is another asset, and sending it would trade that.
+    if symbol_of(draft.product.as_str()).as_deref() != Some(draft.product.as_str()) {
+        return Err(BrokerError::unsupported(format!(
+            "{} is not a stock or ETF ticker, so it is not traded here.",
+            draft.product
+        )));
+    }
     let mut body = Map::new();
     body.insert("symbol".into(), json!(draft.product.as_str()));
     body.insert("side".into(), json!(side_text(draft.side)));

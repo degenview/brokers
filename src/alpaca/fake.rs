@@ -60,6 +60,9 @@ pub struct FakeOrder {
     pub updated_ms: i64,
     /// The order that replaced this one.
     pub replaced_by: Option<String>,
+    /// What Alpaca says the order does to a position: the body's `position_intent`, else the
+    /// intent it infers (a purchase opens, a sale closes).
+    pub position_intent: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +113,15 @@ pub struct State {
     pub fill_replacement: bool,
     /// Orders (by id) that are sent in a form the adapter cannot read, as an odd row would be.
     pub unreadable: Vec<String>,
+    /// Fills (by id) that are sent in a form the adapter cannot read.
+    pub unreadable_fills: Vec<String>,
+    /// Answer 500 to the lookup of what replaced an order, for as long as the nth read (counting
+    /// from 1) of a replaced order has not been made. The runtime reads such an order and then
+    /// asks what replaced it, and a read is tried three times: so reads come in fours, the first
+    /// answered and the next three (the lookup and its two repeats) refused.
+    pub fail_replaced_lookups_through: Option<u32>,
+    /// How many times an order that has been replaced was read.
+    pub replaced_reads: u32,
 }
 
 impl Default for State {
@@ -135,6 +147,9 @@ impl Default for State {
             status_after_replace: None,
             fill_replacement: false,
             unreadable: Vec::new(),
+            unreadable_fills: Vec::new(),
+            fail_replaced_lookups_through: None,
+            replaced_reads: 0,
         }
     }
 }
@@ -182,7 +197,7 @@ fn order_json(order: &FakeOrder) -> Value {
         "symbol": order.symbol, "asset_class": "us_equity",
         "notional": order.notional, "qty": order.qty, "filled_qty": order.filled,
         "filled_avg_price": if filled > Decimal::ZERO { json!(PRICE) } else { Value::Null },
-        "order_class": "", "order_type": order.kind, "type": order.kind, "side": order.side,
+        "order_class": "", "position_intent": order.position_intent, "order_type": order.kind, "type": order.kind, "side": order.side,
         "time_in_force": order.tif, "limit_price": order.limit, "stop_price": order.stop,
         "status": order.status, "extended_hours": false, "legs": null,
         "trail_percent": null, "trail_price": null, "hwm": null
@@ -474,6 +489,13 @@ fn create(state: &mut State, request: &RecordedRequest) -> Reply {
         created_ms: now,
         updated_ms: now,
         replaced_by: None,
+        position_intent: Some(text("position_intent").unwrap_or_else(|| {
+            if text("side").as_deref() == Some("sell") {
+                "sell_to_close".to_owned()
+            } else {
+                "buy_to_open".to_owned()
+            }
+        })),
     };
     // `accepted` is how a new order is first reported; the venue makes it `new` a moment later.
     let mut shown = order.clone();
@@ -497,7 +519,19 @@ fn single_order(state: &mut State, method: &str, id: &str, request: &RecordedReq
         return refusal(404, 40_410_000, "order not found");
     };
     match method {
-        "GET" => Reply::json(200, order_json(&state.orders[index]).to_string()),
+        "GET" => {
+            if state.orders[index].status == "replaced" {
+                state.replaced_reads += 1;
+                if !(state.replaced_reads - 1).is_multiple_of(4)
+                    && state
+                        .fail_replaced_lookups_through
+                        .is_some_and(|last| state.replaced_reads <= last)
+                {
+                    return refusal(500, 50_010_000, "internal server error");
+                }
+            }
+            Reply::json(200, order_json(&state.orders[index]).to_string())
+        }
         "DELETE" => {
             if !matches!(
                 state.orders[index].status.as_str(),
@@ -607,7 +641,13 @@ fn list_fills(state: &State, query: &HashMap<String, String>) -> Reply {
     let page: Vec<Value> = rows
         .into_iter()
         .take(size)
-        .map(|f| fill_json(f, state.orders.iter().find(|o| o.id == f.order_id)))
+        .map(|f| {
+            let mut row = fill_json(f, state.orders.iter().find(|o| o.id == f.order_id));
+            if state.unreadable_fills.contains(&f.id) {
+                row["qty"] = json!(7);
+            }
+            row
+        })
         .collect();
     Reply::json(200, Value::Array(page).to_string())
 }

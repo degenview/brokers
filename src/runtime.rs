@@ -627,6 +627,17 @@ fn unsettled_record(error: &crate::model::pending::JournalError) -> BrokerError 
 struct Refetch {
     id: OrderId,
     due_ms: i64,
+    /// How many times a lookup of a replacement chain has already come up short.
+    attempt: u8,
+}
+
+/// How often a lookup that could not follow an order to its replacement is tried again.
+const MAX_REFETCH_ATTEMPTS: u8 = 12;
+
+/// The wait before the next try of a lookup that came up short: one second, doubling, at most
+/// thirty (about four minutes in all over [`MAX_REFETCH_ATTEMPTS`] tries).
+fn retry_delay_ms(attempt: u8) -> i64 {
+    (1_000_i64 << attempt.min(5)).min(30_000)
 }
 
 struct Worker {
@@ -1040,41 +1051,69 @@ impl Worker {
     }
 
     fn fetch_order(&mut self, id: &OrderId) {
-        self.fetch_order_following(id, 0);
+        self.fetch_order_attempt(id, 0);
+    }
+
+    /// Reads an order and, if that left a replacement unread, tries again later: the retry is
+    /// kept until the replacement is read or [`MAX_REFETCH_ATTEMPTS`] tries are spent.
+    fn fetch_order_attempt(&mut self, id: &OrderId, attempt: u8) {
+        if let Some(pending) = self.fetch_order_following(id, 0)
+            && attempt < MAX_REFETCH_ATTEMPTS
+        {
+            self.schedule_refetch_attempt(pending, retry_delay_ms(attempt), attempt + 1);
+        }
     }
 
     /// Reads an order; if it ended by being replaced under a new id, reads that one too (a lost
     /// answer to an edit leaves the new order unknown, and it may already have filled).
-    fn fetch_order_following(&mut self, id: &OrderId, depth: u8) {
-        let Some(connection) = self.connection.clone() else {
-            return;
-        };
+    ///
+    /// The answer is the order still to be read when the chain could not be followed to its end:
+    /// the replaced order, when the broker has not (yet) said what replaced it, or the
+    /// replacement, when it could not be read. Neither is dropped: a replacement that already
+    /// filled is not an open order, so no later listing would bring it back.
+    fn fetch_order_following(&mut self, id: &OrderId, depth: u8) -> Option<OrderId> {
+        let connection = self.connection.clone()?;
         match connection.order(id) {
             Ok(order) => {
-                let replaced = order.was_replaced();
                 self.apply_order(order.clone(), Source::Refetch);
-                if replaced
-                    && depth < 4
-                    && let Ok(Some(next)) = connection.replacement_of(&order)
-                    && self
-                        .book
-                        .get(&next)
-                        .is_none_or(|known| !known.status.is_terminal())
-                {
-                    self.fetch_order_following(&next, depth + 1);
+                if !order.was_replaced() || depth >= 4 {
+                    return None;
+                }
+                match connection.replacement_of(&order) {
+                    Ok(Some(next))
+                        if self
+                            .book
+                            .get(&next)
+                            .is_some_and(|known| known.status.is_terminal()) =>
+                    {
+                        None
+                    }
+                    Ok(Some(next)) => self.fetch_order_following(&next, depth + 1),
+                    // Replaced, yet no successor named, or the lookup failed: ask again.
+                    Ok(None) => Some(order.id),
+                    Err(_) => Some(order.id),
                 }
             }
             // A lookup that finds nothing is not a failure to report: the order is not visible
-            // yet, or the broker keeps no such record. The next read of the order list says.
-            Err(error) if error.kind == ErrorKind::NotFound => {}
-            Err(error) => self.note_error(&error),
+            // yet, or the broker keeps no such record. The next read of the order list says. A
+            // replacement the broker named is there, though; not finding it yet is asked again.
+            Err(error) if error.kind == ErrorKind::NotFound => (depth > 0).then(|| id.clone()),
+            Err(error) => {
+                self.note_error(&error);
+                (depth > 0).then(|| id.clone())
+            }
         }
     }
 
     fn schedule_refetch(&mut self, id: OrderId, after_ms: i64) {
+        self.schedule_refetch_attempt(id, after_ms, 0);
+    }
+
+    fn schedule_refetch_attempt(&mut self, id: OrderId, after_ms: i64, attempt: u8) {
         self.refetch.push(Refetch {
             id,
             due_ms: self.now() + after_ms,
+            attempt,
         });
     }
 
@@ -1087,7 +1126,7 @@ impl Worker {
             .partition(|r| r.due_ms <= now);
         self.refetch = later;
         for refetch in due {
-            self.fetch_order(&refetch.id);
+            self.fetch_order_attempt(&refetch.id, refetch.attempt);
         }
     }
 
