@@ -102,6 +102,17 @@ pub struct State {
     /// How long after the request the 429 says the allowance returns (`bitvavo-ratelimit-resetat`),
     /// in milliseconds.
     pub rate_limit_reset_in_ms: i64,
+    /// Orders whose client id a list shows as a number, so that it cannot be read.
+    pub unreadable_client_ids: Vec<String>,
+    /// A list's `end` leaves out the row at exactly that time (Bitvavo's documents do not say
+    /// whether it is included, so the adapter must not depend on it either way).
+    pub end_exclusive: bool,
+    /// The market of every `GET /trades`, in the order asked.
+    pub trade_markets: Vec<String>,
+    /// Answer a lookup of one order by client id (`GET /order?clientOrderId=`) with 240, "no such
+    /// order", for an order that is no longer open: the code is documented as "does not exist or
+    /// is no longer active", so this is what a finished order may be told.
+    pub direct_lookup_open_only: bool,
     /// Answer the next N private requests as Bitvavo does one stamped outside its window (403,
     /// code 304), doing nothing.
     pub late_next: usize,
@@ -205,6 +216,9 @@ fn listed(state: &State, order: &FakeOrder) -> Value {
     let mut value = order_json(order);
     if state.unreadable.contains(&order.id) {
         value["filledAmount"] = json!(7);
+    }
+    if state.unreadable_client_ids.contains(&order.id) {
+        value["clientOrderId"] = json!(5);
     }
     value
 }
@@ -543,6 +557,21 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
 }
 
 fn find(state: &State, query: &HashMap<String, String>) -> Result<usize, Reply> {
+    // By client id when it is given: it wins over an order id.
+    if let Some(client) = query.get("clientOrderId") {
+        let Some(market) = query.get("market") else {
+            return Err(refusal(400, 203, "market parameter is required."));
+        };
+        return state
+            .orders
+            .iter()
+            .position(|o| {
+                &o.client_id == client
+                    && &o.market == market
+                    && (!state.direct_lookup_open_only || is_working(&o.status))
+            })
+            .ok_or_else(|| refusal(404, 240, "No order found."));
+    }
     let (Some(market), Some(id)) = (query.get("market"), query.get("orderId")) else {
         return Err(refusal(
             400,
@@ -749,7 +778,14 @@ fn list_orders(state: &State, query: &HashMap<String, String>, open_only: bool) 
         .filter(|o| !open_only || is_working(&o.status))
         .filter(|o| market.is_none_or(|m| m == &o.market))
         .filter(|o| {
-            start.is_none_or(|s| o.created_ms >= s) && end.is_none_or(|e| o.created_ms <= e)
+            start.is_none_or(|s| o.created_ms >= s)
+                && end.is_none_or(|e| {
+                    if state.end_exclusive {
+                        o.created_ms < e
+                    } else {
+                        o.created_ms <= e
+                    }
+                })
         })
         .collect();
     rows.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(b.id.cmp(&a.id)));
@@ -768,12 +804,14 @@ fn list_trades(state: &mut State, query: &HashMap<String, String>) -> Reply {
     if market_of(market).is_none() {
         return refusal(400, 205, "market parameter is invalid.");
     }
+    state.trade_markets.push(market.clone());
     let start = query.get("start").and_then(|v| v.parse::<i64>().ok());
     let end = query.get("end").and_then(|v| v.parse::<i64>().ok());
     if let (Some(start), Some(end)) = (start, end) {
         state.widest_trade_window_ms = state.widest_trade_window_ms.max(end - start);
-        // The documented limit of the trade list: no more than a day at a time.
-        if end - start > DAY_MS {
+        // The documented limit of the trade list, read strictly: "cannot be more than 24 hours",
+        // so not even exactly a day.
+        if end - start >= DAY_MS {
             return refusal(400, 205, "end - start must not exceed 24 hours.");
         }
     }
@@ -781,7 +819,16 @@ fn list_trades(state: &mut State, query: &HashMap<String, String>) -> Reply {
         .trades
         .iter()
         .filter(|t| &t.market == market)
-        .filter(|t| start.is_none_or(|s| t.time_ms >= s) && end.is_none_or(|e| t.time_ms <= e))
+        .filter(|t| {
+            start.is_none_or(|s| t.time_ms >= s)
+                && end.is_none_or(|e| {
+                    if state.end_exclusive {
+                        t.time_ms < e
+                    } else {
+                        t.time_ms <= e
+                    }
+                })
+        })
         .collect();
     rows.sort_by(|a, b| b.time_ms.cmp(&a.time_ms).then(b.id.cmp(&a.id)));
     let page: Vec<Value> = rows

@@ -17,7 +17,8 @@ use super::mapping::{
     self, compound_id, fill_from, is_uuid, order_body, order_from, parse_id, trade_side,
     update_body,
 };
-use super::wire::{FeesDto, OrderDto, TradeDto, opt_decimal};
+use super::paging::{self, Frontier, Listed, MarketRead};
+use super::wire::{FeesDto, OrderDto, TradeDto, opt_decimal, value_ms};
 use crate::adapter::Connection;
 use crate::error::{BrokerError, ErrorKind, Result};
 use crate::model::edit::{EditIssue, edit_issues};
@@ -34,6 +35,14 @@ use crate::model::types::{
 const MAX_PAGE: u32 = 1000;
 const DEFAULT_PAGE: u32 = 50;
 const DAY_MS: i64 = 86_400_000;
+/// How much time one request for trades may span. Bitvavo's lists of trades answer "a period of up
+/// to 24 hours" and say `end` "cannot be more than 24 hours after" `start`; a minute under the day
+/// leaves room for whichever way that limit, and the millisecond past the boundary a page asks
+/// for, is counted.
+const TRADE_WINDOW_MS: i64 = DAY_MS - 60_000;
+/// The most pages of one market a lookup by client id reads before it gives up and says it
+/// could not tell (each is 1000 orders, weighing 5).
+const LOOKUP_PAGES: usize = 10;
 /// How far back a list of fills with no start reaches, over as many pages as are asked for.
 const DEFAULT_LOOKBACK_DAYS: i64 = 7;
 /// How many markets a list of everything asks (each costs Bitvavo's weight of 5).
@@ -135,16 +144,22 @@ fn page_size(asked: u32) -> u32 {
     if asked == 0 { DEFAULT_PAGE } else { asked }.clamp(1, MAX_PAGE)
 }
 
-/// A page cursor of the lists that walk back in time: the time (milliseconds) before which the
-/// next page is asked for.
-const TIME_CURSOR: &str = "t:";
-
-fn time_cursor(cursor: Option<&str>) -> Option<i64> {
-    cursor?.strip_prefix(TIME_CURSOR)?.parse().ok()
+/// What reading a list of orders for one client id found.
+struct Scan {
+    found: Option<LiveOrder>,
+    /// How many rows the list had.
+    rows: usize,
+    /// The oldest creation time among the rows read before the end (or the order), when told.
+    oldest: Option<i64>,
 }
 
-fn join_cursor(ms: i64) -> String {
-    format!("{TIME_CURSOR}{ms}")
+/// A list that could not be searched with certainty: it stays unconfirmed, which is never "not
+/// placed".
+fn unreadable_listing() -> BrokerError {
+    BrokerError::new(
+        ErrorKind::OutcomeUnknown,
+        "Bitvavo's list of orders could not be read in full, so this order could not be confirmed either way.",
+    )
 }
 
 impl BitvavoConnection {
@@ -400,9 +415,15 @@ impl BitvavoConnection {
         Ok(orders)
     }
 
-    /// The order placed under `client_id`, found in the lists of orders: the open ones, then the
-    /// recent ones of the market it was meant for. "Not there" is answered only when every list
-    /// was read; one that could not be leaves the order unconfirmed.
+    /// The order placed under `client_id`, found by asking Bitvavo for it by that id (the open
+    /// orders and, when the market is known, `GET /order` by `clientOrderId`) and then by reading
+    /// the market's orders back to before the order was made.
+    ///
+    /// Only a *conclusive* miss is `None`: the whole window was read, every row was readable and
+    /// none was ours. A page that cannot reach the start of the window, a row whose client id
+    /// cannot be read, any failed read, and a row that is ours but cannot be read are all an error
+    /// (the order stays unconfirmed), because `None` lets the caller record "not placed" and send
+    /// the order again.
     pub(super) fn do_find(
         &self,
         client_id: &ClientOrderId,
@@ -412,49 +433,208 @@ impl BitvavoConnection {
         if !is_uuid(client_id.as_str()) {
             return Ok(None);
         }
-        let wanted = |dto: &OrderDto| {
-            dto.client_order_id
-                .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(client_id.as_str()))
-        };
+        let wanted = client_id.as_str();
+        // Bitvavo's lists are filtered by its own clock: the time the application kept is
+        // converted with the offset measured, and a margin is kept on either side.
+        let window_start = self
+            .server_time_of(since_ms)
+            .saturating_sub(LOOKBACK_MS)
+            .max(0);
         let markets: Vec<String> = match product {
-            Some(product) => vec![product.as_str().to_owned()],
+            Some(product) => {
+                let market = product.as_str();
+                if let Some(order) = self.find_directly(wanted, market)? {
+                    return Ok(Some(order));
+                }
+                let open = self.api.read("/v2/ordersOpen", &[("market", market)])?;
+                if let Some(order) = self.scan(&open, wanted, Some(market))?.found {
+                    return Ok(Some(order));
+                }
+                vec![market.to_owned()]
+            }
             None => {
-                // Every open order, wherever it is, then the recent history of the markets known.
-                let rows = self.api.read("/v2/ordersOpen", &[])?;
-                if let Some(order) = rows_of::<OrderDto>(rows)
-                    .iter()
-                    .filter(|dto| wanted(dto))
-                    .find_map(|dto| order_from(dto, None))
-                {
-                    self.remember(&order);
+                // Every open order, wherever it is, then the history of the markets known.
+                let open = self.api.read("/v2/ordersOpen", &[])?;
+                if let Some(order) = self.scan(&open, wanted, None)?.found {
                     return Ok(Some(order));
                 }
                 self.candidate_markets(MAX_MARKETS)
             }
         };
-        let start = since_ms.saturating_sub(LOOKBACK_MS).max(0).to_string();
         for market in &markets {
-            let mut lists: Vec<Value> = Vec::new();
-            if product.is_some() {
-                lists.push(self.api.read("/v2/ordersOpen", &[("market", market)])?);
-            }
-            lists.push(self.api.read(
-                "/v2/orders",
-                &[("market", market), ("start", &start), ("limit", "1000")],
-            )?);
-            for rows in lists {
-                if let Some(order) = rows_of::<OrderDto>(rows)
-                    .iter()
-                    .filter(|dto| wanted(dto))
-                    .find_map(|dto| order_from(dto, Some(market)))
-                {
-                    self.remember(&order);
-                    return Ok(Some(order));
-                }
+            if let Some(order) = self.find_in_history(wanted, market, window_start)? {
+                return Ok(Some(order));
             }
         }
         Ok(None)
+    }
+
+    /// `GET /order` by market and `clientOrderId` ("if both are set, `clientOrderId` wins"). An
+    /// answer that names the order is the order. Bitvavo's "no such order" (240) is *not* an
+    /// answer here: the code is documented as "does not exist or is no longer active", so an order
+    /// that has finished may be reported absent, and the lists are read as well.
+    fn find_directly(&self, wanted: &str, market: &str) -> Result<Option<LiveOrder>> {
+        let value = match self.api.read(
+            "/v2/order",
+            &[("market", market), ("clientOrderId", wanted)],
+        ) {
+            Ok(value) => value,
+            Err(error) if order_is_absent(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // Whatever answered about another order proves nothing about this one.
+        let ours = value
+            .get("clientOrderId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.eq_ignore_ascii_case(wanted));
+        if !ours {
+            return Ok(None);
+        }
+        let order = object_of::<OrderDto>(value)
+            .as_ref()
+            .and_then(|dto| order_from(dto, Some(market)))
+            .ok_or_else(unreadable_listing)?;
+        self.remember(&order);
+        Ok(Some(order))
+    }
+
+    /// Reads a market's orders back, newest first, until the page that reaches `window_start` (the
+    /// start of the time the order can have been made in, on Bitvavo's clock) or the end of the
+    /// list. `None` only when all of that was read and the order is not in it.
+    fn find_in_history(
+        &self,
+        wanted: &str,
+        market: &str,
+        window_start: i64,
+    ) -> Result<Option<LiveOrder>> {
+        let size = MAX_PAGE.to_string();
+        let mut end: Option<i64> = None;
+        for _ in 0..LOOKUP_PAGES {
+            let end_text = end.map(|end| end.to_string());
+            let mut query = vec![("market", market), ("limit", size.as_str())];
+            if let Some(end) = end_text.as_deref() {
+                query.push(("end", end));
+            }
+            let rows = self.api.read("/v2/orders", &query)?;
+            let scan = self.scan(&rows, wanted, Some(market))?;
+            if let Some(order) = scan.found {
+                return Ok(Some(order));
+            }
+            // A page that was not full is the whole list; a page that reaches back to before the
+            // order can have been made has read all it could be in.
+            if scan.rows < MAX_PAGE as usize
+                || scan.oldest.is_none_or(|oldest| oldest <= window_start)
+            {
+                return Ok(None);
+            }
+            let oldest = scan.oldest.unwrap_or_default();
+            // One past the oldest row, so that a service that excludes its `end` still lists the
+            // rows that share the oldest millisecond. A page that goes no further back than the
+            // last is not progress.
+            let next = oldest.saturating_add(1);
+            if end.is_some_and(|end| next >= end) {
+                return Err(unreadable_listing());
+            }
+            end = Some(next);
+        }
+        Err(BrokerError::new(
+            ErrorKind::OutcomeUnknown,
+            "Bitvavo lists too many orders in this market to look through them all. This order could not be confirmed.",
+        ))
+    }
+
+    /// Looks through a list of orders for the one with this client id. A row that is ours but
+    /// cannot be read, and a row whose client id cannot be told, are errors: nothing may be
+    /// skipped past in a search whose "not here" is acted on.
+    fn scan(&self, rows: &Value, wanted: &str, market: Option<&str>) -> Result<Scan> {
+        let Some(rows) = rows.as_array() else {
+            return Err(unreadable_listing());
+        };
+        let mut oldest: Option<i64> = None;
+        for row in rows {
+            let Some(object) = row.as_object() else {
+                return Err(unreadable_listing());
+            };
+            let ours = match object.get("clientOrderId") {
+                // An order without a client id was not placed by this crate, which always sends one.
+                None | Some(Value::Null) => false,
+                Some(Value::String(id)) => id.eq_ignore_ascii_case(wanted),
+                Some(_) => return Err(unreadable_listing()),
+            };
+            if ours {
+                let order = serde_json::from_value::<OrderDto>(row.clone())
+                    .ok()
+                    .and_then(|dto| order_from(&dto, market))
+                    .ok_or_else(unreadable_listing)?;
+                self.remember(&order);
+                return Ok(Scan {
+                    found: Some(order),
+                    rows: rows.len(),
+                    oldest,
+                });
+            }
+            if let Some(created) = object
+                .get("created")
+                .and_then(|created| value_ms(&Some(created.clone())))
+            {
+                oldest = Some(oldest.map_or(created, |oldest| oldest.min(created)));
+            }
+        }
+        Ok(Scan {
+            found: None,
+            rows: rows.len(),
+            oldest,
+        })
+    }
+
+    /// One market's page of its order history, for [`paging::page`]: the rows that can be read,
+    /// and how far down the market is complete.
+    fn history_read(
+        &self,
+        market: &str,
+        frontier: Option<&Frontier>,
+        size: usize,
+        start: Option<i64>,
+    ) -> Result<MarketRead<LiveOrder>> {
+        let (size_text, end_text, start_text) = (
+            size.to_string(),
+            frontier.map(|f| f.end_param().to_string()),
+            start.map(|start| start.to_string()),
+        );
+        let mut query = vec![("market", market), ("limit", size_text.as_str())];
+        if let Some(end) = end_text.as_deref() {
+            query.push(("end", end));
+        }
+        if let Some(start) = start_text.as_deref() {
+            query.push(("start", start));
+        }
+        let rows = self.api.read("/v2/orders", &query)?;
+        let raw = rows.as_array().cloned().unwrap_or_default();
+        let mut listed = Vec::new();
+        let mut oldest: Option<i64> = None;
+        for row in raw.iter().cloned() {
+            let Ok(dto) = serde_json::from_value::<OrderDto>(row) else {
+                continue;
+            };
+            let Some(ts) = value_ms(&dto.created) else {
+                continue;
+            };
+            oldest = Some(oldest.map_or(ts, |oldest| oldest.min(ts)));
+            if let Some(order) = order_from(&dto, Some(market)) {
+                self.remember(&order);
+                listed.push(Listed {
+                    ts,
+                    key: order.id.as_str().to_owned(),
+                    item: order,
+                });
+            }
+        }
+        let full = raw.len() >= size;
+        Ok(MarketRead {
+            rows: listed,
+            // Nothing is older than the start asked for.
+            more_below: oldest.filter(|oldest| full && start.is_none_or(|start| *oldest > start)),
+        })
     }
 
     pub(super) fn do_order_history(
@@ -462,57 +642,37 @@ impl BitvavoConnection {
         filter: &HistoryFilter,
         cursor: Option<&str>,
     ) -> Result<Page<LiveOrder>> {
-        let limit = page_size(filter.limit);
-        let limit_text = limit.to_string();
+        let limit = page_size(filter.limit) as usize;
         let markets: Vec<String> = match &filter.product {
             Some(product) => vec![product.as_str().to_owned()],
             None => self.candidate_markets(MAX_MARKETS),
         };
-        let end = time_cursor(cursor).or(filter.end_ms);
         let start = filter.start_ms.filter(|start| *start > 0);
-        let mut items: Vec<LiveOrder> = Vec::new();
-        let mut any_full = false;
-        for market in &markets {
-            let mut query: Vec<(&str, String)> =
-                vec![("market", market.clone()), ("limit", limit_text.clone())];
-            if let Some(end) = end {
-                query.push(("end", end.to_string()));
-            }
-            if let Some(start) = start {
-                query.push(("start", start.to_string()));
-            }
-            let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let rows = self.api.read("/v2/orders", &query)?;
-            let page = rows_of::<OrderDto>(rows);
-            any_full |= page.len() >= limit as usize;
-            for order in page.iter().filter_map(|dto| order_from(dto, Some(market))) {
-                self.remember(&order);
-                items.push(order);
-            }
-        }
-        // Newest first; the end of a time window is not inclusive here, whatever Bitvavo does with
-        // it, so an order is never on two pages.
-        items.sort_by(|a, b| {
-            b.created_ms
-                .cmp(&a.created_ms)
-                .then_with(|| b.id.as_str().cmp(a.id.as_str()))
+        // A window's `end` is not inclusive: the first page starts just before it.
+        let frontier = cursor.and_then(Frontier::parse).or_else(|| {
+            filter.end_ms.map(|end| Frontier {
+                ts: end - 1,
+                seen: std::collections::BTreeSet::new(),
+            })
         });
-        items.dedup_by(|a, b| a.id == b.id);
-        items.retain(|order| {
-            end.is_none_or(|end| order.created_ms.is_none_or(|t| t < end))
-                && start.is_none_or(|start| order.created_ms.is_none_or(|t| t >= start))
-        });
-        let more = any_full || items.len() > limit as usize;
-        items.truncate(limit as usize);
-        let next_cursor = more
-            .then(|| items.last().and_then(|order| order.created_ms))
-            .flatten()
-            .map(join_cursor);
-        items.retain(|order| {
-            (filter.statuses.is_empty() || filter.statuses.contains(&order.status))
-                && filter.product.as_ref().is_none_or(|p| p == &order.product)
-        });
-        Ok(Page { items, next_cursor })
+        let (rows, next) = paging::page(frontier.as_ref(), limit, MAX_PAGE as usize, |f, size| {
+            markets
+                .iter()
+                .map(|market| self.history_read(market, f, size, start))
+                .collect()
+        })?;
+        let items = rows
+            .into_iter()
+            .map(|row| row.item)
+            .filter(|order| {
+                (filter.statuses.is_empty() || filter.statuses.contains(&order.status))
+                    && filter.product.as_ref().is_none_or(|p| p == &order.product)
+            })
+            .collect();
+        Ok(Page {
+            items,
+            next_cursor: next.map(|frontier| frontier.cursor()),
+        })
     }
 
     /// The side of an order, as the connection has seen it, or else as Bitvavo says now.
@@ -527,15 +687,70 @@ impl BitvavoConnection {
         self.do_order(order).ok().map(|order| order.side)
     }
 
-    /// One day's trades (`GET /v2/trades` answers no more than a day at a time), in every market
-    /// asked, newest first. The page's cursor walks back a day further.
+    /// One market's trades in the time a page asks about, for [`paging::page`]. `GET /v2/trades`
+    /// answers no more than a day at a time, so a market that does not fill its page is complete
+    /// down to the start of its window, and the next page is the window before it.
+    fn trades_read(
+        &self,
+        market: &str,
+        frontier: Option<&Frontier>,
+        size: usize,
+        floor: i64,
+        now: i64,
+        wanted_order: Option<&str>,
+    ) -> Result<MarketRead<TradeDto>> {
+        let end = frontier.map_or(now.saturating_add(1), Frontier::end_param);
+        let start = end.saturating_sub(TRADE_WINDOW_MS).max(floor);
+        let (size_text, start_text, end_text) =
+            (size.to_string(), start.to_string(), end.to_string());
+        let rows = self.api.read(
+            "/v2/trades",
+            &[
+                ("market", market),
+                ("limit", &size_text),
+                ("start", &start_text),
+                ("end", &end_text),
+            ],
+        )?;
+        let raw = rows_of::<TradeDto>(rows.clone());
+        let full = rows.as_array().map_or(0, Vec::len) >= size;
+        let mut listed = Vec::new();
+        let mut oldest: Option<i64> = None;
+        for mut trade in raw {
+            let Some(ts) = value_ms(&trade.timestamp) else {
+                continue;
+            };
+            oldest = Some(oldest.map_or(ts, |oldest| oldest.min(ts)));
+            if trade.market.is_empty() {
+                trade.market = market.to_owned();
+            }
+            if wanted_order.is_some_and(|uuid| !trade.order_id.eq_ignore_ascii_case(uuid)) {
+                continue;
+            }
+            listed.push(Listed {
+                ts,
+                key: format!("{market}:{}", trade.id),
+                item: trade,
+            });
+        }
+        let more_below = if full {
+            oldest.filter(|oldest| *oldest > floor)
+        } else {
+            // Not full: this window is all there is down to its start; the day before it is next.
+            (start > floor).then_some(start)
+        };
+        Ok(MarketRead {
+            rows: listed,
+            more_below,
+        })
+    }
+
     pub(super) fn do_fills(
         &self,
         filter: &FillFilter,
         cursor: Option<&str>,
     ) -> Result<Page<LiveFill>> {
-        let limit = page_size(filter.limit);
-        let limit_text = limit.to_string();
+        let limit = page_size(filter.limit) as usize;
         let now = self.signer_now();
         let mut floor = filter
             .start_ms
@@ -564,48 +779,25 @@ impl BitvavoConnection {
                 None => (self.candidate_markets(MAX_MARKETS), None),
             },
         };
-        let end = time_cursor(cursor).or(filter.end_ms).unwrap_or(now + 1);
-        let start = (end - DAY_MS).max(floor);
-        let (start_text, end_text) = (start.to_string(), end.to_string());
-        let mut trades: Vec<(TradeDto, String)> = Vec::new();
-        // Where a market that filled its page stopped: the page after this one resumes there.
-        let mut resume: Option<i64> = None;
-        for market in &markets {
-            let rows = self.api.read(
-                "/v2/trades",
-                &[
-                    ("market", market),
-                    ("limit", &limit_text),
-                    ("start", &start_text),
-                    ("end", &end_text),
-                ],
-            )?;
-            let page = rows_of::<TradeDto>(rows);
-            if page.len() >= limit as usize
-                && let Some(oldest) = page
-                    .iter()
-                    .filter_map(|trade| super::wire::value_ms(&trade.timestamp))
-                    .min()
-            {
-                resume = Some(resume.map_or(oldest, |at| at.min(oldest)));
-            }
-            for mut trade in page {
-                if trade.market.is_empty() {
-                    trade.market.clone_from(market);
-                }
-                trades.push((trade, market.clone()));
-            }
-        }
+        // A window's `end` is not inclusive: the first page starts just before it.
+        let frontier = cursor.and_then(Frontier::parse).or_else(|| {
+            filter.end_ms.map(|end| Frontier {
+                ts: end - 1,
+                seen: std::collections::BTreeSet::new(),
+            })
+        });
+        let (rows, next) = paging::page(frontier.as_ref(), limit, MAX_PAGE as usize, |f, size| {
+            markets
+                .iter()
+                .map(|market| {
+                    self.trades_read(market, f, size, floor, now, wanted_order.as_deref())
+                })
+                .collect()
+        })?;
         let mut lookups = 0;
         let mut items: Vec<LiveFill> = Vec::new();
         let mut sides: HashMap<String, Option<Side>> = HashMap::new();
-        for (trade, _) in &trades {
-            if wanted_order
-                .as_deref()
-                .is_some_and(|uuid| !trade.order_id.eq_ignore_ascii_case(uuid))
-            {
-                continue;
-            }
+        for Listed { item: trade, .. } in &rows {
             let Some(market) = mapping::symbol_of(&trade.market) else {
                 continue;
             };
@@ -622,13 +814,9 @@ impl BitvavoConnection {
                 items.push(fill);
             }
         }
-        items.sort_by(|a, b| b.time_ms.cmp(&a.time_ms).then_with(|| b.id.cmp(&a.id)));
-        items.dedup_by(|a, b| a.id == b.id);
-        // Another page: where a full market stopped, or the day before this one, down to the floor.
-        let next_end = resume.or((start > floor).then_some(start));
         Ok(Page {
             items,
-            next_cursor: next_end.map(join_cursor),
+            next_cursor: next.map(|frontier| frontier.cursor()),
         })
     }
 
@@ -918,22 +1106,7 @@ mod estimate_tests {
     }
 
     #[test]
-    fn cursors_walk_back_in_time_and_nothing_else_is_read_as_one() {
-        assert_eq!(
-            time_cursor(Some("t:1706100650751")),
-            Some(1_706_100_650_751)
-        );
-        assert_eq!(join_cursor(5), "t:5");
-        for bad in [
-            None,
-            Some(""),
-            Some("1"),
-            Some("t:"),
-            Some("t:x"),
-            Some("h:1"),
-        ] {
-            assert_eq!(time_cursor(bad), None, "{bad:?}");
-        }
+    fn page_sizes_are_bounded() {
         assert_eq!(page_size(0), DEFAULT_PAGE);
         assert_eq!(page_size(5000), MAX_PAGE);
         assert_eq!(page_size(7), 7);

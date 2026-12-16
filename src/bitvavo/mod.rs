@@ -24,6 +24,7 @@ mod mapping;
 #[cfg(test)]
 mod network_tests;
 mod orders;
+mod paging;
 pub mod signer;
 mod stream;
 mod wire;

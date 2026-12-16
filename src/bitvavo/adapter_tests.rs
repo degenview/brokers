@@ -1049,11 +1049,11 @@ fn fills_are_read_a_day_at_a_time_on_the_side_of_the_order_and_walk_back() {
         }
     }
     assert!(cursor.is_none(), "the walk ends at the floor");
-    assert_eq!(pages, 7, "a week, a day at a time");
+    assert_eq!(pages, 8, "a week, a little under a day at a time");
     assert_eq!(fills.len(), 3);
     assert!(
-        exchange.rest.with_state(|s| s.widest_trade_window_ms) <= DAY_MS,
-        "no request asked for more than a day"
+        exchange.rest.with_state(|s| s.widest_trade_window_ms) < DAY_MS,
+        "no request asked for a day or more"
     );
     assert!(
         fills.windows(2).all(|w| w[0].time_ms >= w[1].time_ms),
@@ -1306,6 +1306,341 @@ fn an_error_on_the_stream_ends_the_connection_with_its_code_and_a_new_one_is_mad
             .iter()
             .all(|e| !matches!(e, StreamEvent::Orders { .. })),
         "nothing that was not an order was made into one"
+    );
+    handle.stop();
+}
+
+// ---- Looking an order up by its client id, and paging, without losing or repeating a row ----
+
+/// An order made at `created_ms` that this connection never placed (made in Bitvavo's own app, or
+/// filling the lists), directly in the exchange's books.
+fn inject_order(exchange: &BitvavoExchange, market: &str, n: u32, created_ms: i64) -> OrderId {
+    let id = format!("0a0a0a0a-0000-4000-8000-{n:012}");
+    exchange.rest.with_state(|s| {
+        s.orders.push(super::fake::FakeOrder {
+            id: id.clone(),
+            client_id: format!("0b0b0b0b-0000-4000-8000-{n:012}"),
+            market: market.to_owned(),
+            side: "buy".to_owned(),
+            kind: "limit".to_owned(),
+            tif: "GTC".to_owned(),
+            amount: Some("0.001".to_owned()),
+            amount_quote: None,
+            price: Some("49950".to_owned()),
+            trigger: None,
+            post_only: false,
+            status: "filled".to_owned(),
+            filled: "0.001".to_owned(),
+            created_ms,
+            updated_ms: created_ms,
+        });
+    });
+    OrderId::new(format!("{market}:{id}"))
+}
+
+#[test]
+fn a_submission_is_asked_for_by_its_client_id_and_a_finished_one_the_lookup_cannot_see_is_read_from_the_list()
+ {
+    let exchange = BitvavoExchange::start();
+    let connection = connect(&exchange);
+    let market = ProductId::new(MARKET);
+    let id = place(
+        connection.as_ref(),
+        &limit(MARKET, Side::Buy, "0.001", "49950"),
+        1,
+    );
+    let before = count(&exchange, "GET /v2/order");
+    let found = connection
+        .find_submission(&client(1), &market, 0)
+        .unwrap()
+        .expect("found");
+    assert_eq!(found.id, id);
+    assert_eq!(
+        count(&exchange, "GET /v2/order"),
+        before + 1,
+        "asked for by client id"
+    );
+    // Bitvavo's answer for an order that is no longer active may be "no such order" (240): the
+    // lists are read next, and the order is in them.
+    exchange.rest.set_order(&raw(&id), "FILLED", "0.001");
+    exchange
+        .rest
+        .with_state(|s| s.direct_lookup_open_only = true);
+    let found = connection
+        .find_submission(&client(1), &market, 0)
+        .unwrap()
+        .expect("found in the list");
+    assert_eq!(found.id, id);
+    assert_eq!(found.status, OrderStatus::Filled);
+}
+
+#[test]
+fn a_lookup_that_could_not_read_everything_is_an_error_and_never_not_placed() {
+    let exchange = BitvavoExchange::start();
+    let connection = connect(&exchange);
+    let market = ProductId::new(MARKET);
+    let id = place(
+        connection.as_ref(),
+        &limit(MARKET, Side::Buy, "0.001", "49950"),
+        1,
+    );
+    exchange.rest.set_order(&raw(&id), "FILLED", "0.001");
+    exchange
+        .rest
+        .with_state(|s| s.direct_lookup_open_only = true);
+    let now = SystemClock.now_ms();
+    let other = inject_order(&exchange, MARKET, 1, now - 1000);
+
+    // A row whose client id cannot be read might be the order asked for.
+    exchange
+        .rest
+        .with_state(|s| s.unreadable_client_ids.push(raw(&other)));
+    assert!(
+        connection
+            .find_submission(&client(9), &market, 0)
+            .is_err_and(|e| e.kind == ErrorKind::OutcomeUnknown),
+        "an unreadable row is not a miss"
+    );
+    exchange
+        .rest
+        .with_state(|s| s.unreadable_client_ids.clear());
+    assert!(
+        connection
+            .find_submission(&client(9), &market, 0)
+            .unwrap()
+            .is_none(),
+        "everything readable and not there: a real miss"
+    );
+
+    // The order itself is listed but cannot be read: not a miss either.
+    exchange.rest.with_state(|s| s.unreadable.push(raw(&id)));
+    assert!(
+        connection.find_submission(&client(1), &market, 0).is_err(),
+        "an unreadable order of ours is an error"
+    );
+    exchange.rest.with_state(|s| s.unreadable.clear());
+
+    // A page that cannot be walked back to the start of the window (a thousand orders at one
+    // millisecond: asking again returns the same page) is an error, not a miss.
+    for n in 10..1_011 {
+        inject_order(&exchange, MARKET, n, now);
+    }
+    let result = connection.find_submission(&client(9), &market, now - 5000);
+    assert!(
+        result.is_err_and(|e| e.kind == ErrorKind::OutcomeUnknown),
+        "a window that could not be read to its start"
+    );
+}
+
+#[test]
+fn a_lookup_reads_back_through_many_pages_and_uses_the_window_on_bitvavos_clock() {
+    let exchange = BitvavoExchange::start();
+    // This computer's clock is an hour ahead of Bitvavo's.
+    let connection = exchange
+        .broker()
+        .connect(&credentials(), &exchange.env(Arc::new(Skewed(3_600_000))))
+        .expect("connects");
+    let market = ProductId::new(MARKET);
+    let id = place(
+        connection.as_ref(),
+        &limit(MARKET, Side::Buy, "0.001", "49950"),
+        1,
+    );
+    exchange.rest.set_order(&raw(&id), "FILLED", "0.001");
+    exchange
+        .rest
+        .with_state(|s| s.direct_lookup_open_only = true);
+    // Twelve hundred newer orders push ours onto a second page of the list.
+    let now = SystemClock.now_ms();
+    exchange
+        .rest
+        .with_state(|s| s.orders[0].created_ms = now - 5000);
+    for n in 0..1_200 {
+        inject_order(&exchange, MARKET, 100 + n, now - 4000 + i64::from(n));
+    }
+    // What the application kept is on its own clock: an hour ahead.
+    let since = Skewed(3_600_000).now_ms() - 60_000;
+    let found = connection
+        .find_submission(&client(1), &market, since)
+        .unwrap()
+        .expect("found on the second page");
+    assert_eq!(found.id, id);
+}
+
+fn ids_of(page: &crate::model::orders::Page<crate::model::types::LiveOrder>) -> Vec<OrderId> {
+    page.items.iter().map(|o| o.id.clone()).collect()
+}
+
+#[test]
+fn order_history_neither_drops_nor_repeats_orders_that_share_a_millisecond_whichever_way_end_is_read()
+ {
+    for exclusive in [false, true] {
+        for limit_size in [1u32, 2, 3] {
+            let exchange = BitvavoExchange::start();
+            exchange.rest.with_state(|s| s.end_exclusive = exclusive);
+            let connection = connect(&exchange);
+            let now = SystemClock.now_ms();
+            let mut expected = Vec::new();
+            for (n, offset) in [(1, 0), (2, 0), (3, 0), (4, 0), (5, 10), (6, 20)] {
+                expected.push(inject_order(&exchange, MARKET, n, now - 1000 - offset));
+            }
+            expected.sort();
+            let filter = HistoryFilter {
+                product: Some(ProductId::new(MARKET)),
+                limit: limit_size,
+                ..HistoryFilter::default()
+            };
+            let mut seen = Vec::new();
+            let mut cursor: Option<String> = None;
+            for _ in 0..30 {
+                let page = connection
+                    .order_history(&filter, cursor.as_deref())
+                    .unwrap();
+                seen.extend(ids_of(&page));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert!(cursor.is_none(), "the walk ends (limit {limit_size})");
+            let mut sorted = seen.clone();
+            sorted.sort();
+            assert_eq!(
+                sorted, expected,
+                "every order once (limit {limit_size}, end excluded: {exclusive})"
+            );
+        }
+    }
+}
+
+#[test]
+fn fills_of_several_markets_are_paged_without_skipping_a_busy_one() {
+    for exclusive in [false, true] {
+        let exchange = BitvavoExchange::start();
+        exchange.rest.with_state(|s| s.end_exclusive = exclusive);
+        let connection = connect(&exchange);
+        // Both markets are ones the account uses.
+        place(
+            connection.as_ref(),
+            &limit(MARKET, Side::Buy, "0.001", "49950"),
+            1,
+        );
+        place(
+            connection.as_ref(),
+            &limit(OTHER_MARKET, Side::Buy, "0.01", "2995"),
+            2,
+        );
+        let now = SystemClock.now_ms();
+        let times: [(&str, &str, i64); 7] = [
+            (MARKET, "a1", 100),
+            (MARKET, "a2", 200),
+            (MARKET, "a3", 300),
+            (MARKET, "a4", 400),
+            (OTHER_MARKET, "b1", 250),
+            (OTHER_MARKET, "b2", 350),
+            (OTHER_MARKET, "b3", 350),
+        ];
+        exchange.rest.with_state(|s| {
+            for (market, id, ago) in times {
+                s.trades.push(FakeTrade {
+                    id: id.to_owned(),
+                    order_id: "00000000-0000-4000-8000-0000000000aa".to_owned(),
+                    market: market.to_owned(),
+                    side: "buy".to_owned(),
+                    amount: "0.001".to_owned(),
+                    price: "50000".to_owned(),
+                    time_ms: now - 60_000 - ago,
+                });
+            }
+        });
+        for limit_size in [1u32, 2, 3] {
+            let filter = FillFilter {
+                limit: limit_size,
+                ..FillFilter::default()
+            };
+            let mut seen: Vec<String> = Vec::new();
+            let mut cursor: Option<String> = None;
+            for _ in 0..40 {
+                let page = connection.fills(&filter, cursor.as_deref()).unwrap();
+                seen.extend(page.items.iter().map(|f| f.id.clone()));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert!(cursor.is_none(), "the walk ends");
+            let mut sorted = seen.clone();
+            sorted.retain(|id| !id.is_empty());
+            let injected: Vec<&String> = seen
+                .iter()
+                .filter(|id| ["a1", "a2", "a3", "a4", "b1", "b2", "b3"].contains(&id.as_str()))
+                .collect();
+            assert_eq!(
+                injected.len(),
+                7,
+                "every trade, once (limit {limit_size}, end excluded: {exclusive}): {seen:?}"
+            );
+            let unique: std::collections::BTreeSet<&String> = seen.iter().collect();
+            assert_eq!(unique.len(), seen.len(), "none twice: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn an_order_from_outside_is_known_by_its_market_before_the_stream_passes_it_on() {
+    use crate::model::events::{EventSink, StreamEvent};
+    use std::sync::Mutex;
+
+    /// What the application does when an order changes: reads the fills of the account.
+    struct ReadsFills {
+        connection: Mutex<Option<Arc<dyn Connection>>>,
+        asked: Mutex<Vec<String>>,
+        exchange_markets: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    }
+    impl EventSink for ReadsFills {
+        fn event(&self, event: StreamEvent) {
+            if !matches!(event, StreamEvent::Orders { .. }) {
+                return;
+            }
+            let connection = self.connection.lock().unwrap().clone();
+            if let Some(connection) = connection {
+                let before = (self.exchange_markets)().len();
+                let _ = connection.fills(&FillFilter::default(), None);
+                let markets = (self.exchange_markets)();
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .extend(markets.into_iter().skip(before));
+            }
+        }
+    }
+
+    let exchange = Arc::new(BitvavoExchange::start_pushing());
+    let ours: Arc<dyn Connection> = Arc::from(connect(&exchange));
+    let probe = Arc::clone(&exchange);
+    let sink = Arc::new(ReadsFills {
+        connection: Mutex::new(Some(Arc::clone(&ours))),
+        asked: Mutex::new(Vec::new()),
+        exchange_markets: Arc::new(move || probe.rest.with_state(|s| s.trade_markets.clone())),
+    });
+    let mut handle = ours.open_stream(sink.clone()).unwrap();
+    wait_for("the stream to be live", || {
+        exchange.stream.requests().len() >= 2
+    });
+    // Another connection (Bitvavo's own app, say) places an order in a market this one never read.
+    let elsewhere = connect(&exchange);
+    place(
+        elsewhere.as_ref(),
+        &limit(OTHER_MARKET, Side::Buy, "0.01", "2995"),
+        7,
+    );
+    wait_for("the fills to be read on that event", || {
+        !sink.asked.lock().unwrap().is_empty()
+    });
+    assert!(
+        sink.asked.lock().unwrap().iter().any(|m| m == OTHER_MARKET),
+        "the order's market is among those the fills were read from: {:?}",
+        sink.asked.lock().unwrap()
     );
     handle.stop();
 }

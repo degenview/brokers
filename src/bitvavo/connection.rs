@@ -18,7 +18,7 @@ use crate::auth::RequestSigner;
 use crate::error::{BrokerError, ErrorKind, Result};
 use crate::http::HttpClient;
 use crate::model::capabilities::{Capabilities, Tradability};
-use crate::model::events::EventSink;
+use crate::model::events::{EventSink, StreamEvent};
 use crate::model::orders::{
     CancelResult, EditOutcome, EditPreview, FeeSummary, FillFilter, HistoryFilter, OrderChange,
     OrderPreview, Page, PlacedOrder,
@@ -70,7 +70,45 @@ pub struct BitvavoConnection {
     timing: StreamTiming,
     network: Arc<dyn Network>,
     secrets: Vec<String>,
-    pub(super) memory: Mutex<Memory>,
+    pub(super) memory: Arc<Mutex<Memory>>,
+}
+
+/// Records that `order` exists in `memory`: its market is one the account uses, and its side is
+/// known.
+fn note_order(memory: &Mutex<Memory>, now_ms: i64, order: &LiveOrder) {
+    let mut memory = lock(memory);
+    memory
+        .markets
+        .insert(order.product.as_str().to_owned(), now_ms);
+    if memory.sides.len() >= SIDES_KEPT {
+        memory.sides.clear();
+    }
+    memory
+        .sides
+        .insert(order.id.as_str().to_owned(), order.side);
+}
+
+/// The sink of the account stream: it records the markets of the orders it carries *before* it
+/// passes them on. The runtime reads the fills of an order's market when the order changes, and
+/// that read asks the connection for the markets the account uses: an order that arrives by the
+/// stream first (placed in Bitvavo's own app, in a market this connection never read) must
+/// already be in that list when the read happens.
+struct RememberingSink {
+    inner: Arc<dyn EventSink>,
+    memory: Arc<Mutex<Memory>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl EventSink for RememberingSink {
+    fn event(&self, event: StreamEvent) {
+        if let StreamEvent::Orders { orders, .. } = &event {
+            let now = self.clock.now_ms();
+            for order in orders {
+                note_order(&self.memory, now, order);
+            }
+        }
+        self.inner.event(event);
+    }
 }
 
 pub(super) fn unreadable(what: &str) -> BrokerError {
@@ -184,13 +222,18 @@ impl BitvavoConnection {
             timing: env.stream_timing,
             network: Arc::clone(env.network()),
             secrets,
-            memory: Mutex::new(memory),
+            memory: Arc::new(Mutex::new(memory)),
         })
     }
 
     /// Bitvavo's clock now, as far as it is known.
     pub(super) fn server_now_ms(&self) -> i64 {
         self.signer.server_now_ms()
+    }
+
+    /// A time kept on this computer's clock, as Bitvavo's clock reads it.
+    pub(super) fn server_time_of(&self, local_ms: i64) -> i64 {
+        self.signer.to_server_ms(local_ms)
     }
 
     fn note_asset(memory: &mut Memory, row: &BalanceDto) {
@@ -212,16 +255,7 @@ impl BitvavoConnection {
 
     /// Records that `order` exists: its market is one the account uses, and its side is known.
     pub(super) fn remember(&self, order: &LiveOrder) {
-        let mut memory = lock(&self.memory);
-        memory
-            .markets
-            .insert(order.product.as_str().to_owned(), self.clock.now_ms());
-        if memory.sides.len() >= SIDES_KEPT {
-            memory.sides.clear();
-        }
-        memory
-            .sides
-            .insert(order.id.as_str().to_owned(), order.side);
+        note_order(&self.memory, self.clock.now_ms(), order);
     }
 
     /// Records the market and side of an order this crate just placed.
@@ -507,7 +541,11 @@ impl Connection for BitvavoConnection {
                 network: Arc::clone(&self.network),
                 name: "bitvavo-account-stream",
             },
-            sink,
+            Arc::new(RememberingSink {
+                inner: sink,
+                memory: Arc::clone(&self.memory),
+                clock: Arc::clone(&self.clock),
+            }),
         ))
     }
 
