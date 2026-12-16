@@ -1,0 +1,122 @@
+[
+ {
+  "market": "BTC-EUR",
+  "status": "trading",
+  "base": "BTC",
+  "quote": "EUR",
+  "pricePrecision": null,
+  "minOrderInBaseAsset": "0.00012497",
+  "minOrderInQuoteAsset": "5.00",
+  "maxOrderInBaseAsset": "24993.76982287",
+  "maxOrderInQuoteAsset": "1000000000.00",
+  "quantityDecimals": 8,
+  "notionalDecimals": 2,
+  "tickSize": "1.00",
+  "maxOpenOrders": 400,
+  "feeCategory": "A",
+  "orderTypes": [
+   "market",
+   "limit",
+   "stopLoss",
+   "stopLossLimit",
+   "takeProfit",
+   "takeProfitLimit"
+  ]
+ },
+ {
+  "market": "ETH-EUR",
+  "status": "trading",
+  "base": "ETH",
+  "quote": "EUR",
+  "pricePrecision": null,
+  "minOrderInBaseAsset": "0.00394632",
+  "minOrderInQuoteAsset": "5.00",
+  "maxOrderInBaseAsset": "789264.86446090",
+  "maxOrderInQuoteAsset": "1000000000.00",
+  "quantityDecimals": 8,
+  "notionalDecimals": 2,
+  "tickSize": "0.010",
+  "maxOpenOrders": 100,
+  "feeCategory": "A",
+  "orderTypes": [
+   "market",
+   "limit",
+   "stopLoss",
+   "stopLossLimit",
+   "takeProfit",
+   "takeProfitLimit"
+  ]
+ },
+ {
+  "market": "MOG-EUR",
+  "status": "trading",
+  "base": "MOG",
+  "quote": "EUR",
+  "pricePrecision": null,
+  "minOrderInBaseAsset": "103110856",
+  "minOrderInQuoteAsset": "5.00",
+  "maxOrderInBaseAsset": "20622171299290005",
+  "maxOrderInQuoteAsset": "1000000000.00",
+  "quantityDecimals": 0,
+  "notionalDecimals": 2,
+  "tickSize": "0.000000000001",
+  "maxOpenOrders": 100,
+  "feeCategory": "A",
+  "orderTypes": [
+   "market",
+   "limit",
+   "stopLoss",
+   "stopLossLimit",
+   "takeProfit",
+   "takeProfitLimit"
+  ]
+ },
+ {
+  "market": "BTC-USDC",
+  "status": "trading",
+  "base": "BTC",
+  "quote": "USDC",
+  "pricePrecision": null,
+  "minOrderInBaseAsset": "0.00011599",
+  "minOrderInQuoteAsset": "5.000000",
+  "maxOrderInBaseAsset": "23198.93129379",
+  "maxOrderInQuoteAsset": "1000000000.000000",
+  "quantityDecimals": 8,
+  "notionalDecimals": 6,
+  "tickSize": "1.00",
+  "maxOpenOrders": 100,
+  "feeCategory": "B",
+  "orderTypes": [
+   "market",
+   "limit",
+   "stopLoss",
+   "stopLossLimit",
+   "takeProfit",
+   "takeProfitLimit"
+  ]
+ },
+ {
+  "market": "AF-EUR",
+  "status": "halted",
+  "base": "AF",
+  "quote": "EUR",
+  "pricePrecision": null,
+  "minOrderInBaseAsset": "666.666",
+  "minOrderInQuoteAsset": "5.00",
+  "maxOrderInBaseAsset": "1333333333.000",
+  "maxOrderInQuoteAsset": "10000000.00",
+  "quantityDecimals": 3,
+  "notionalDecimals": 2,
+  "tickSize": "0.000000100",
+  "maxOpenOrders": 100,
+  "feeCategory": "A",
+  "orderTypes": [
+   "market",
+   "limit",
+   "stopLoss",
+   "stopLossLimit",
+   "takeProfit",
+   "takeProfitLimit"
+  ]
+ }
+]

@@ -3,17 +3,17 @@ name = "degenview-brokers"
 version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
-description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot and Alpaca (US stocks and ETFs)."
+description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca (US stocks and ETFs) and Bitvavo spot."
 license = "GPL-3.0-only"
 repository = "https://github.com/degenview/brokers"
 readme = "README.md"
-keywords = ["coinbase", "binance", "kraken", "okx", "alpaca"]
+keywords = ["coinbase", "binance", "okx", "alpaca", "bitvavo"]
 categories = ["api-bindings", "finance"]
 # Only what a consumer needs: no CI, no agent notes.
 include = ["/src", "/docs", "/README.md", "/LICENSE", "/Cargo.toml"]
 
 [features]
-default = ["coinbase", "binance", "kraken", "okx", "alpaca"]
+default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo"]
 # The Coinbase Advanced Trade adapter (spot).
 coinbase = []
 # The Binance spot adapter (api.binance.com, HMAC keys).
@@ -24,6 +24,8 @@ kraken = []
 okx = []
 # The Alpaca adapter (US stocks and ETFs: live and paper accounts, API key ID and secret key).
 alpaca = []
+# The Bitvavo adapter (api.bitvavo.com, API key and secret; EUR and USDC spot markets).
+bitvavo = []
 # A loopback mock exchange and the shared conformance scenarios, for this crate's tests and for
 # the application's. Never enable it in a shipped build.
 testing = []
@@ -50,6 +52,10 @@ getrandom = "0.4.3"
 [[example]]
 name = "mock_exchange"
 required-features = ["testing"]
+
+[[example]]
+name = "bitvavo_mock"
+required-features = ["testing", "bitvavo"]
 
 [lints.rust]
 unsafe_code = "forbid"
