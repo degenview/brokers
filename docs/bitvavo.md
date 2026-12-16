@@ -54,6 +54,38 @@ Keyless calls against the live service (2026-12-16):
   `1548172481125`, the `POST /v2/order` example) and the WebSocket one `653fc050...0d6f`
   (timestamp `1548175200641`).
 
+Read in open-source clients (2026-12-16; **code read, not run, no key used**): the official
+Python (`python-bitvavo-api`) and Node (`node-bitvavo-api`) libraries, `ccxt` (REST and `pro`),
+`larscom/bitvavo-go`, `dcompoze/bitvavo-api-client` (Rust), `cyberjunky/bitvavo-aio`, `cryptoxlib-aio`
+and `jorijn/bitcoin-dca` (a PHP tool that has traded real money with Bitvavo, the best evidence of
+the lot). Their comments mostly copy Bitvavo's documentation, so "settled" below means code that is
+used against the live service does it this way:
+
+* **The signed string includes the query**: `timestamp + METHOD + "/v2" + path?query + body`
+  (seven clients: Python, Node, Go, ccxt, `bitvavo-aio`, Rust, PHP).
+* **The WebSocket authenticate success** is `{"event": "authenticate", "authenticated": true}`
+  (ccxt `pro`, `cryptoxlib-aio`, the Python and Node libraries; the Go client sends no `window`,
+  which is optional).
+* **`operatorId`** is any integer: the official Node examples send `1`; ccxt and the documentation's
+  FAQ require an integer on create, update and cancel only; no client sends one on a `GET`. A
+  constant `1` is right (it only blurs attribution if another program uses `1` on the same account).
+* **`clientOrderId` is accepted by `GET`, `PUT` and `DELETE /order`** (ccxt `fetchOrder` and
+  `cancelOrder` send it instead of `orderId`; the documentation: "clientOrderId wins").
+* **The price step is `tickSize`** (ccxt: `pricePrecision` is "deprecated, mostly 0", ignored).
+* **`bitvavo-ratelimit-resetat` is a Unix time in milliseconds** (Python, Node, Go).
+* **`GET /order` answers for a finished order**: `bitcoin-dca` polls it until `status` is `filled`
+  and reads the `fills`.
+* **`stopLossLimit` and `takeProfitLimit` use `triggerAmount`, `triggerType: "price"` and
+  `triggerReference: "lastTrade"`**, and `awaitingTrigger` is an open order (ccxt).
+* **Statuses.** The documentation lists `new`, `awaitingTrigger`, `partiallyFilled`, `filled`,
+  `canceled` and `expired`. The Go client and ccxt also know `canceledAuction`,
+  `canceledSelfTradePrevention`, `canceledIOC`, `canceledFOK`, `canceledMarketProtection` and
+  `canceledPostOnly`, so every status that starts with `canceled` is read as cancelled.
+* **A fee can be in the base asset**: `bitcoin-dca` reads a `feePaid` in BTC from a BTC-EUR market
+  buy. It is converted to the quote asset (see "Orders").
+* **Codes outside Bitvavo's table**: ccxt names `103` (rate limit), `104` (too many new orders) and
+  `233` ("Order must be active (status new or partiallyFilled) to allow updating/cancelling").
+
 ## Authentication
 
 Every private REST request carries `Bitvavo-Access-Key`, `Bitvavo-Access-Timestamp` (Unix
@@ -61,7 +93,9 @@ milliseconds), `Bitvavo-Access-Window` (10000) and `Bitvavo-Access-Signature`, t
 of `HMAC-SHA256(secret, timestamp + METHOD + "/v2/path" [+ "?query"] + body)`. The body is the exact
 JSON text sent. Public paths (`/time`, `/markets`, `/assets`, `/ticker/*`) are sent with no header
 at all, which keeps the key's allowance for orders (the fake exchange checks that none carries a
-key).
+key). The Python library and the Rust client sign every call once a key is set, and the
+documentation says that gives a higher limit that counts against the key and not the address;
+this crate does not (see "Known limits").
 
 The timestamp must be inside the window of Bitvavo's clock, so it is this computer's clock plus
 the offset measured against `GET /v2/time` when connecting (middle of the exchange against the
@@ -148,8 +182,12 @@ fingerprint shows nothing of the key. The unconfirmed-order journal is scoped to
   `side` is the **taker's** (documented that way for REST, as the order's for the WebSocket
   `fill`), so a fill's side is read from the order (remembered when seen, else one
   `GET /v2/order`, at most 20 lookups a call) and only when the order cannot be read is the
-  taker's side used (flipped when `taker` is false). A fee in an asset other than the market's
-  quote asset is not added up (shown as 0).
+  taker's side used (flipped when `taker` is false).
+* **Fees are in the quote asset.** A fee in the quote asset (EUR) is taken as it is. A market buy may
+  carry its fee in the base asset (BTC): it is multiplied by the fill's price (an order's fee by
+  its average price) to give the quote amount, so it is not recorded as 0. A fee in any other asset,
+  or one in the base asset of an order with nothing filled, cannot be added and counts as 0 (not
+  known).
 * **Find by client id.** The open orders (all markets when no market is given, else the market's)
   and then the market's orders since the submission time; "not found" is answered only when every
   list was read. `find_submission` uses the order's market.
@@ -163,10 +201,16 @@ fingerprint shows nothing of the key. The unconfirmed-order journal is scoped to
   cannot be read, a reused client id) is **`OutcomeUnknown`**: the order is looked up by client id,
   never sent again. A reply to a create that has no uuid for `orderId` is unknown too.
 * **Rate limit.** 429 with code 105 blocks the key until the time in the `bitvavo-ratelimit-resetat`
-  header (Unix ms; Bitvavo sends no `Retry-After`; a minute when the header is missing). A read
+  header (Unix ms; Bitvavo sends no `Retry-After`). When the header is missing the time in the text
+  ("The ban expires at <ms>.", which the Python and Node libraries also read) is used, else a minute.
+  Codes 103 and 104 (too many requests, too many new orders: ccxt, not in Bitvavo's table, status
+  not known) are rate limits too, whatever their status. A read
   waits for it only if that is short; a longer wait is returned as a rate limit with the wait
   (`retry_after_ms`), which the runtime honours, rather than held inside a sync. A 105 is not
-  retried inside a read more than the shared client allows. A write is never repeated. The adapter
+  retried inside a read more than the shared client allows. A write is never repeated.
+* **Code 233 and 240.** A cancel or an edit of an order that is not active (240, or 233 from ccxt)
+  is "no such open order": a cancel then reads the order to say whether it filled, and an edit says
+  the order is gone, not that the change was refused. The adapter
   keeps at least 150 ms between requests.
 * **Finding an order by client id** (`find_submission`, which has the market) never answers "not found" unless it read
   everything it could be in. It asks `GET /order` with market and `clientOrderId`, then the open
@@ -192,6 +236,14 @@ fingerprint shows nothing of the key. The unconfirmed-order journal is scoped to
   channel; `{"event": "order", ...}` frames become `Orders` events (not snapshots, Bitvavo sends
   none: the runtime re-reads the orders on every connect); `fill` frames are ignored, the order's
   `filledAmount` says it and the fills are read from the trades list.
+* `"markets": "*"` is what Bitvavo's AsyncAPI description allows for the account channel
+  (`accountSubscriptionRequest`: "Instead of an array of markets, use `*` as the value"). **No
+  open-source client sends it** (all list markets) and it was not tried with a key, so it is
+  unproven. If Bitvavo refused it, the stream would never open: an error reply to the subscription
+  (or a `subscribed` answer without the account channel) ends the connection with a reason that
+  says the subscription failed (`the subscription to the account's order updates failed: ... (205)`),
+  and it is never reported connected without events. The first live run settles it; the fallback
+  would be to list the known markets and subscribe again when one appears.
 * Any message with an `errorCode` ends the connection (reason scrubbed of credentials and
   signatures, control characters dropped, cut to 200 characters) and a new one is made with a
   backoff. An account that does not trade is silent for days: liveness is the WebSocket ping after
@@ -211,13 +263,12 @@ fingerprint shows nothing of the key. The unconfirmed-order journal is scoped to
 * **Every authenticated response shape.** Orders, trades, balances, fees and the stream's frames
   are read from the documentation; none was seen with a key. A missing or null field is read as
   absent, and one row that cannot be read is skipped.
-* **Query in the signature.** That the query string is part of the signed path (`/v2/ordersOpen?market=BTC-EUR`)
-  is how Bitvavo's own libraries sign it; the documentation names only the path, and the two known
-  answers have no query. If it is wrong every read with a query is refused with 309, at the first
+* **Query in the signature.** Settled by seven open-source clients (see "Verified"); still not run
+  with a key. If it were wrong every read with a query would be refused with 309, at the first
   connect.
-* **The WebSocket authenticate success** (`{"event": "authenticate", "authenticated": true}`) and
-  that `"markets": "*"` is accepted as the documentation says (an array of markets is the other
-  form). A failure shape was observed (above).
+* **`"markets": "*"` is accepted** by the account subscription, as the AsyncAPI description says
+  (an array of markets is the other form). Still unknown: no client sends it. A refusal would
+  fail the stream with a clear reason (see "The account stream").
 * **Weights.** `ordersOpen` without a market 100, with one 5; `/balance` 5; `/orders` and `/trades`
   5 each and *requiring* `market`; `/account/fees` 1; the order endpoints 1 (from the
   documentation's weight lines).
@@ -227,21 +278,28 @@ fingerprint shows nothing of the key. The unconfirmed-order journal is scoped to
   drops what was shown, so it does not matter). `orderIdFrom/To` and `tradeIdFrom/To` are not used:
   their meaning is undocumented, so paging is by time and ids.
 * **`PUT` keeps the order id.** The documentation says the order is updated; if Bitvavo answers
-  with a different id it is followed.
-* **The REST trade `side`** (taker's or order's; the two pages of the documentation disagree).
-* **Fee currency and the fee on a buy.** That `feePaid` of an order is in the quote asset and
-  charged on top of what is bought; a fee in another currency is left out of `fees`.
+  with a different id it is followed. No client states or tests either way (ccxt and the Go client
+  just parse the answer).
+* **The REST trade `side`** (taker's or order's): the REST page says the taker's, the WebSocket fill
+  page the order's, the Go client's field follows the taker, ccxt reads it as ours. Still unknown;
+  the order's own side is used whenever the order is known.
+* **Fee currency and the fee on a buy.** Corrected by `bitcoin-dca`: a market buy may carry its fee
+  in the **base** asset, which is converted to the quote asset at the fill's price (an order's
+  average price). A fee in any other asset is not known and counts as 0. Whether a limit buy ever
+  does is not known.
 * **Status after a cancel.** That an order stays `new` until the stream and the next read say
-  `canceled` (Bitvavo may cancel before answering).
-* **`awaitingTrigger`, `restatementReason` values and the stop-limit parameters** are read from the
-  documentation's enumerations.
+  `canceled` (or one of the `canceled...` variants; Bitvavo may cancel before answering).
+* **`restatementReason` values** are read from the documentation's enumeration; no client uses
+  them. `awaitingTrigger` and the stop-limit parameters are settled (see "Verified").
 
 ## Known limits
 
 Found in review, and left as they are (none can place an order twice or lose one):
 
-* **`GET /order` may answer 240 for a finished order.** The documentation words the code "does not
-  exist or is no longer active". A 240 is therefore never taken as "not placed"; the lists are read.
+* **`GET /order` may answer 240 for a finished order.** Probably false: `bitcoin-dca` polls it for a
+  filled order and ccxt's sample is a `filled` one; 240 is also what a concurrent update of the same
+  order produces (ccxt's wording). The documentation words the code "does not exist or is no longer
+  active", so a 240 is still never taken as "not placed" and the lists are read as well.
 * **A rate-limited write ends as `OutcomeUnknown`.** A write is sent once; a 429 on it is reported
   with its wait, and the order is looked up by client id, which is safe.
 * **Request weight.** A sync reads `ordersOpen` (100 without a market), balances (5) and, per
@@ -250,10 +308,17 @@ Found in review, and left as they are (none can place an order twice or lose one
   verified.
 * **Public calls are counted per IP** (not per key) and shared with whatever else on this computer
   reads Bitvavo's market data, such as the application's charts; a 15-minute block applies to the
-  address, not the key.
-* **A fee in another currency shows as 0.** Only a fee in the market's quote currency is added to
-  `fees`; a trade not yet settled has no fee at first and the fee is learned when it settles (a
-  repeat of the fill with a larger fee updates the fill instead of being dropped).
+  address, not the key. They are sent unsigned on purpose: signing them would count them against the
+  key (the Python library and the Rust client do, for the higher limit the documentation names), and
+  the key's allowance is what orders need. The trade-off is the address's allowance, which the
+  charts share.
+* **A fee in an unrelated currency shows as 0.** A fee in the market's quote currency is added to
+  `fees` as it is and one in its base currency converted at the fill's price; any other is not known
+  and counts as 0, which is how this crate says a fee is not known (the neutral model has no
+  "unknown" fee). A trade not yet settled has no fee at first and the fee is learned when it
+  settles (a repeat of the fill with a larger fee updates the fill instead of being dropped).
+* **A status this crate does not know** (not `canceled...`) is shown as still working, with its name
+  in the reason, until one it knows arrives.
 * **Stop-limit is offered even if the market's `orderTypes` lack `stopLossLimit`.** Bitvavo refuses
   it (237 or 238), which is reported as a refusal.
 * **One failed read in a sync loses the others.** A sync reads several lists; the runtime, not the
@@ -262,7 +327,7 @@ Found in review, and left as they are (none can place an order twice or lose one
 ## What could not be tested live
 
 All of it that needs a key: every authenticated read, the permission probes (codes 310 and 311), the
-query in the signature, an order of each type, the stream's authentication success and its update
+query in the signature (settled by clients, not run), an order of each type, the stream's authentication success and its update
 frames, a partial fill, an edit, a rate limit, a reused client id, the 24-hour window of the trade
 list, the fees of a non-default category.
 
