@@ -99,6 +99,12 @@ pub struct State {
     pub refuse_create: bool,
     /// Answer the next N requests with 429.
     pub rate_limit_next: usize,
+    /// How long after the request the 429 says the allowance returns (`bitvavo-ratelimit-resetat`),
+    /// in milliseconds.
+    pub rate_limit_reset_in_ms: i64,
+    /// Answer the next N private requests as Bitvavo does one stamped outside its window (403,
+    /// code 304), doing nothing.
+    pub late_next: usize,
     /// Answer every private request as a revoked key would.
     pub revoked: bool,
     /// Refuse a request whose timestamp is outside its window of the real time (Bitvavo does;
@@ -339,8 +345,12 @@ impl FakeBitvavo {
             }
             if state.rate_limit_next > 0 {
                 state.rate_limit_next -= 1;
+                // Bitvavo sends no Retry-After: it names the time the counter resets.
                 return refusal(429, 105, "Rate limit exceeded. Try again in a minute.")
-                    .with_header("Retry-After", "1");
+                    .with_header(
+                        "bitvavo-ratelimit-resetat",
+                        &(SystemClock.now_ms() + state.rate_limit_reset_in_ms).to_string(),
+                    );
             }
             route(&mut state, request)
         });
@@ -426,6 +436,10 @@ fn check_auth(state: &mut State, request: &RecordedRequest) -> Option<Reply> {
     }
     if state.revoked || key != API_KEY {
         return refuse(state, 305, "No active API key found.");
+    }
+    if state.late_next > 0 {
+        state.late_next -= 1;
+        return refuse(state, 304, "The Bitvavo-Access-Window is exceeded.");
     }
     let stamped: i64 = timestamp.parse().unwrap_or(0);
     let now = SystemClock.now_ms();

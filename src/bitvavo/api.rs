@@ -16,7 +16,9 @@
 //!   gateway, a proxy, a moved endpoint) says nothing about the order.
 
 use serde_json::Value;
+use std::sync::Arc;
 
+use super::signer::{BitvavoSigner, is_public};
 use crate::error::{BrokerError, ErrorKind, Result};
 use crate::http::HttpClient;
 
@@ -24,8 +26,14 @@ use crate::http::HttpClient;
 const ECHO_LIMIT: usize = 140;
 /// Bitvavo's "the order does not exist or is no longer active".
 pub const NO_SUCH_ORDER: &str = "240";
-/// How long Bitvavo blocks a key that exceeded its allowance, in milliseconds.
-const BLOCK_MS: u64 = 60_000;
+/// How long Bitvavo blocks a key that exceeded its allowance, in milliseconds: the wait when its
+/// answer does not say (it says in `bitvavo-ratelimit-resetat`).
+pub const BLOCK_MS: u64 = 60_000;
+/// Bitvavo's header with the time its allowance comes back, in Unix milliseconds.
+pub const RESET_HEADER: &str = "bitvavo-ratelimit-resetat";
+/// How old the measured difference between this computer's clock and Bitvavo's may be before it
+/// is measured again, in milliseconds. Clocks are stepped by time sync, sleep and wake.
+const CLOCK_FRESH_MS: i64 = 5 * 60 * 1000;
 
 /// What a request is for, which decides what its failures mean.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,39 +53,100 @@ impl Op {
 
 pub struct Api {
     http: HttpClient,
+    signer: Arc<BitvavoSigner>,
+}
+
+/// A request Bitvavo refused for its time (a stamp outside the window, or one it cannot read).
+/// Nothing was done: it is a matter of this computer's clock or of a slow request.
+fn is_timing(error: &BrokerError) -> bool {
+    error.kind == ErrorKind::Permission
+        && matches!(error.code.as_deref(), Some("302" | "303" | "304"))
 }
 
 impl Api {
-    pub fn new(http: HttpClient) -> Self {
-        Self { http }
+    /// `http` must already ask for Bitvavo's reset header (see [`Api::client`]).
+    pub fn new(http: HttpClient, signer: Arc<BitvavoSigner>) -> Self {
+        Self { http, signer }
     }
 
-    /// A read. Repeated on a transient failure.
+    /// The HTTP client of a connection: the signer's, and a rate limit that waits as long as
+    /// Bitvavo says (its clock, as the signer knows it).
+    pub fn client(http: HttpClient, signer: &Arc<BitvavoSigner>) -> HttpClient {
+        let clock = Arc::clone(signer);
+        http.with_reset_header(RESET_HEADER, BLOCK_MS, move || clock.server_now_ms())
+    }
+
+    /// Measures how far this computer's clock is from Bitvavo's (the middle of the exchange
+    /// against its answer), so that requests are stamped with Bitvavo's time.
+    pub fn sync_clock(&self) -> Result<()> {
+        let before = self.signer.local_now_ms();
+        let time = self
+            .http
+            .get("/v2/time", &[])
+            .map_err(|error| self.refine(error, Op::Read))?;
+        let after = self.signer.local_now_ms();
+        let server = time.get("time").and_then(Value::as_i64).ok_or_else(|| {
+            BrokerError::new(ErrorKind::Invalid, "Bitvavo's time could not be read.")
+        })?;
+        self.signer.set_offset(server - (before + after) / 2);
+        Ok(())
+    }
+
+    /// Before a signed request: measure the clock again if it was not measured lately. Failing
+    /// here is no failure of the request it precedes.
+    fn keep_clock(&self, path: &str) {
+        if !is_public(path) && self.signer.offset_age_ms() > CLOCK_FRESH_MS {
+            let _ = self.sync_clock();
+        }
+    }
+
+    /// A read. Repeated on a transient failure. A refusal for its time is answered by measuring
+    /// the clock again and asking once more: the request is stamped afresh, and a read changes
+    /// nothing, so the second is safe.
     pub fn read(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        self.http
-            .get(path, query)
-            .map_err(|error| self.refine(error, Op::Read))
+        self.keep_clock(path);
+        match self.http.get(path, query) {
+            Err(error) if is_timing(&error) => {
+                let _ = self.sync_clock();
+                self.http
+                    .get(path, query)
+                    .map_err(|error| self.refine(error, Op::Read))
+            }
+            other => other.map_err(|error| self.refine(error, Op::Read)),
+        }
     }
 
     /// `POST` a new order. Sent once.
     pub fn place(&self, path: &str, body: &Value) -> Result<Value> {
+        self.keep_clock(path);
         self.http
             .post(path, body)
-            .map_err(|error| self.refine(error, Op::Place))
+            .map_err(|error| self.after_write(error, Op::Place))
     }
 
     /// `PUT` an order. Sent once.
     pub fn change(&self, path: &str, body: &Value) -> Result<Value> {
+        self.keep_clock(path);
         self.http
             .put(path, body)
-            .map_err(|error| self.refine(error, Op::Change))
+            .map_err(|error| self.after_write(error, Op::Change))
     }
 
     /// `DELETE` an order (its market, id and operator in the query). Sent once.
     pub fn cancel(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        self.keep_clock(path);
         self.http
             .write_query("DELETE", path, query)
-            .map_err(|error| self.refine(error, Op::Cancel))
+            .map_err(|error| self.after_write(error, Op::Cancel))
+    }
+
+    /// A write is never sent again, but a refusal for its time says the clock needs measuring:
+    /// the next request is then right.
+    fn after_write(&self, error: BrokerError, op: Op) -> BrokerError {
+        if is_timing(&error) {
+            let _ = self.sync_clock();
+        }
+        self.refine(error, op)
     }
 
     /// The status and message Bitvavo sent, which the shared client wrote into the detail as
@@ -160,8 +229,15 @@ impl Api {
             // 403: a key problem (3xx) or a permission.
             (ErrorKind::Permission, _) => match code_text {
                 "300" | "301" | "305" | "306" | "308" | "309" => Self::auth(""),
-                "302" | "303" | "304" => Self::auth(
-                    "The request was refused for its time: this computer's clock may be wrong.",
+                // A refusal for time says nothing of the key. On a read it is tried again by
+                // the caller; on a write Bitvavo did nothing, and the clock has been measured
+                // again.
+                "302" | "303" | "304" if op.writes() => refusal(
+                    "it arrived outside the time Bitvavo allows (this computer's clock may be wrong, or the connection was slow); the clock was measured again, so try once more",
+                ),
+                "302" | "303" | "304" => BrokerError::new(
+                    ErrorKind::Transient,
+                    "Bitvavo refused the request for its time (this computer's clock may be wrong, or the connection was slow). It will be tried again.",
                 ),
                 "307" => Self::auth(
                     "The key is limited to certain IP addresses, and this computer's is not one of them.",
@@ -213,7 +289,7 @@ impl Api {
                 ErrorKind::RateLimited {
                     retry_after_ms: retry_after_ms.or(Some(BLOCK_MS)),
                 },
-                "Bitvavo is rate limiting this key (1000 points a minute). Wait about a minute.",
+                "Bitvavo is rate limiting this key (1000 points a minute). Requests wait until it allows them again.",
             ),
             // Everything else is the shared client's own answer, unchanged.
             _ => return self.clean(error),
@@ -285,13 +361,21 @@ mod tests {
     }
 
     fn api() -> Api {
-        Api::new(HttpClient::new(
-            "http://127.0.0.1:9",
-            Arc::new(Nothing),
-            Scrubber::new(["the-secret-value"]),
-            Duration::ZERO,
-            Arc::new(Direct),
-        ))
+        let signer = Arc::new(BitvavoSigner::new(
+            "k",
+            "the-secret-value",
+            Arc::new(crate::adapter::SystemClock),
+        ));
+        Api::new(
+            HttpClient::new(
+                "http://127.0.0.1:9",
+                Arc::new(Nothing),
+                Scrubber::new(["the-secret-value"]),
+                Duration::ZERO,
+                Arc::new(Direct),
+            ),
+            signer,
+        )
     }
 
     /// What the shared client makes of a Bitvavo error, as `refine` receives it.

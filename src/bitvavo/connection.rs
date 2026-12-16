@@ -126,25 +126,24 @@ impl BitvavoConnection {
         let signer = Arc::new(BitvavoSigner::new(key, secret, Arc::clone(&env.clock)));
         let secrets: Vec<String> = credentials.secret_values().map(str::to_owned).collect();
         let gap = env.request_gap(super::descriptor::DESCRIPTOR.min_request_gap_ms);
-        let api = Arc::new(Api::new(HttpClient::new(
-            env.base_url().unwrap_or(BASE_URL),
-            Arc::clone(&signer) as Arc<dyn RequestSigner>,
-            Scrubber::new(secrets.iter().map(String::as_str)),
-            gap,
-            Arc::clone(env.network()),
-        )));
+        let api = Arc::new(Api::new(
+            Api::client(
+                HttpClient::new(
+                    env.base_url().unwrap_or(BASE_URL),
+                    Arc::clone(&signer) as Arc<dyn RequestSigner>,
+                    Scrubber::new(secrets.iter().map(String::as_str)),
+                    gap,
+                    Arc::clone(env.network()),
+                ),
+                &signer,
+            ),
+            Arc::clone(&signer),
+        ));
 
         // Bitvavo refuses a request whose time is outside its window, so the first thing is how
-        // far this computer's clock is from Bitvavo's: the middle of the exchange against the
-        // answer.
-        let before = env.clock.now_ms();
-        let time = api.read("/v2/time", &[])?;
-        let after = env.clock.now_ms();
-        let server = time
-            .get("time")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| unreadable("the time"))?;
-        signer.set_offset(server - (before + after) / 2);
+        // far this computer's clock is from Bitvavo's. It is measured again whenever it is old
+        // (see `Api`), so a clock stepped later is absorbed.
+        api.sync_clock()?;
 
         // The balance needs View; the open orders of one market need Trade (Bitvavo shows orders
         // and trades only to a key that can trade). A key that cannot do both is no use here, and

@@ -55,6 +55,8 @@ pub struct BitvavoSigner {
     clock: Arc<dyn Clock>,
     /// Bitvavo's time minus this computer's, in milliseconds.
     offset_ms: AtomicI64,
+    /// This computer's clock when the offset was measured; zero when it never was.
+    measured_ms: AtomicI64,
 }
 
 impl fmt::Debug for BitvavoSigner {
@@ -88,12 +90,36 @@ impl BitvavoSigner {
             key: hmac::Key::new(hmac::HMAC_SHA256, api_secret.trim().as_bytes()),
             clock,
             offset_ms: AtomicI64::new(0),
+            measured_ms: AtomicI64::new(0),
         }
     }
 
-    /// Records how far this computer's clock is from Bitvavo's.
+    /// Records how far this computer's clock is from Bitvavo's, as of now.
     pub fn set_offset(&self, offset_ms: i64) {
         self.offset_ms.store(offset_ms, Ordering::SeqCst);
+        self.measured_ms
+            .store(self.clock.now_ms().max(1), Ordering::SeqCst);
+    }
+
+    /// This computer's clock, which is what a timestamp the application kept was made with.
+    pub fn local_now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    /// How long ago the offset was measured, in milliseconds; `i64::MAX` if it never was. A
+    /// computer's clock is stepped by time sync, sleep and wake, so an old offset is not trusted.
+    pub fn offset_age_ms(&self) -> i64 {
+        match self.measured_ms.load(Ordering::SeqCst) {
+            0 => i64::MAX,
+            at => self.clock.now_ms().saturating_sub(at).max(0),
+        }
+    }
+
+    /// A time kept on this computer's clock (an order's creation, as the application stored it),
+    /// as Bitvavo's clock reads it. Bitvavo filters its lists by its own times, so a window made
+    /// from a local time without this is wrong by as much as the two clocks differ.
+    pub fn to_server_ms(&self, local_ms: i64) -> i64 {
+        local_ms.saturating_add(self.offset_ms.load(Ordering::SeqCst))
     }
 
     /// Bitvavo's clock now, as far as it is known, in milliseconds.

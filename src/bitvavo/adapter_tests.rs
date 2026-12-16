@@ -136,6 +136,131 @@ fn public_reads_carry_no_key_and_private_ones_are_signed_and_the_clock_is_correc
     });
 }
 
+/// A clock that can be stepped, as a computer's is by time sync or by waking from sleep.
+struct Steppable(std::sync::atomic::AtomicI64);
+
+impl Clock for Steppable {
+    fn now_ms(&self) -> i64 {
+        SystemClock.now_ms() + self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn a_clock_stepped_after_connecting_is_measured_again_before_a_request_is_refused() {
+    let exchange = BitvavoExchange::start();
+    exchange.rest.with_state(|s| s.enforce_window = true);
+    let clock = Arc::new(Steppable(std::sync::atomic::AtomicI64::new(0)));
+    let connection = exchange
+        .broker()
+        .connect(&credentials(), &exchange.env(clock.clone()))
+        .expect("connects");
+    connection.balances().expect("in step");
+    // The computer's clock is stepped six minutes (a time sync, a wake from sleep). The offset
+    // measured at connect is now wrong by that much, and older than the time it is trusted for.
+    // Without measuring again every request would be stamped six minutes off and refused, and a
+    // refusal of a read used to end the session.
+    clock
+        .0
+        .store(6 * 60_000, std::sync::atomic::Ordering::SeqCst);
+    connection.balances().expect("measured again, then sent");
+    let id = place(
+        connection.as_ref(),
+        &limit(MARKET, Side::Buy, "0.001", "49950"),
+        1,
+    );
+    connection.order(&id).expect("still in step");
+    exchange.rest.with_state(|s| {
+        assert_eq!(
+            s.refused_signatures, 0,
+            "no request went out stamped wrongly"
+        );
+    });
+    assert!(
+        count(&exchange, "GET /v2/time") >= 2,
+        "the clock was read again"
+    );
+}
+
+#[test]
+fn a_read_refused_for_its_time_measures_the_clock_and_is_asked_once_more() {
+    let exchange = BitvavoExchange::start();
+    let connection = connect(&exchange);
+    let before = count(&exchange, "GET /v2/balance");
+    exchange.rest.with_state(|s| s.late_next = 1);
+    connection
+        .balances()
+        .expect("the second ask, stamped afresh, is answered");
+    assert_eq!(count(&exchange, "GET /v2/balance"), before + 2);
+    // Twice in a row: what Bitvavo says is about the time, never about the key, so the session
+    // is not ended (an authentication error ends it: the credentials are dropped and the broker
+    // stops).
+    exchange.rest.with_state(|s| s.late_next = 2);
+    let error = connection.balances().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Transient, "{error:?}");
+    assert_eq!(error.code.as_deref(), Some("304"));
+    assert!(error.to_string().contains("clock"), "{error}");
+    connection
+        .balances()
+        .expect("and the next read is answered");
+}
+
+#[test]
+fn a_write_refused_for_its_time_is_not_sent_again_and_is_a_refusal_not_a_bad_key() {
+    let exchange = BitvavoExchange::start();
+    let connection = connect(&exchange);
+    let draft = limit(MARKET, Side::Buy, "0.001", "49950");
+    let posts = count(&exchange, "POST /v2/order");
+    let clock_reads = count(&exchange, "GET /v2/time");
+    exchange.rest.with_state(|s| s.late_next = 1);
+    let error = connection.place(&draft, &client(1)).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Rejected, "{error:?}");
+    assert_eq!(
+        count(&exchange, "GET /v2/time"),
+        clock_reads + 1,
+        "the clock was measured again for the next request"
+    );
+    assert!(error.to_string().contains("clock"), "{error}");
+    assert_eq!(count(&exchange, "POST /v2/order"), posts + 1, "sent once");
+    assert!(
+        exchange.rest.with_state(|s| s.order_bodies.is_empty()),
+        "Bitvavo did nothing"
+    );
+    // The clock was measured again, so trying once more works.
+    connection.place(&draft, &client(1)).expect("placed");
+}
+
+#[test]
+fn a_rate_limit_is_waited_out_until_bitvavo_says_and_not_asked_into() {
+    let exchange = BitvavoExchange::start();
+    let connection = connect(&exchange);
+    // Bitvavo names the time its counter resets: a minute from now.
+    exchange.rest.with_state(|s| {
+        s.rate_limit_next = 1;
+        s.rate_limit_reset_in_ms = 45_000;
+    });
+    let before = count(&exchange, "GET /v2/balance");
+    let error = connection.balances().unwrap_err();
+    let ErrorKind::RateLimited {
+        retry_after_ms: Some(wait),
+    } = error.kind
+    else {
+        panic!("{error:?}");
+    };
+    // The wait is until the reset time (about 45 s), not a fixed minute and not 5 s.
+    assert!((40_000..=46_000).contains(&wait), "{wait}");
+    assert_eq!(
+        count(&exchange, "GET /v2/balance"),
+        before + 1,
+        "no repeat into the block"
+    );
+    // A short block is waited out by the read itself.
+    exchange.rest.with_state(|s| {
+        s.rate_limit_next = 1;
+        s.rate_limit_reset_in_ms = 300;
+    });
+    connection.balances().expect("asked again after the reset");
+}
+
 #[test]
 fn a_key_is_refused_when_it_cannot_view_and_trade() {
     let exchange = BitvavoExchange::start();
