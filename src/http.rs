@@ -30,6 +30,9 @@ const READ_ATTEMPTS: usize = 3;
 /// The longest we wait because a broker asked us to, per attempt.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(5);
 const DETAIL_LIMIT: usize = 500;
+/// The longest a broker's stated reset time is believed, in milliseconds: a wrong or hostile
+/// header must not stop a connection for hours.
+const MAX_RESET_WAIT_MS: u64 = 30 * 60 * 1000;
 
 /// Whether `url` names a loopback host exactly (`127.0.0.1`, `localhost`, `[::1]`).
 pub fn is_loopback_url(url: &str) -> bool {
@@ -251,6 +254,16 @@ impl Resolver for NetworkResolver {
     }
 }
 
+/// How a broker that sends no `Retry-After` says when a blocked allowance comes back: a header
+/// with a Unix time in milliseconds.
+struct ResetHint {
+    header: &'static str,
+    /// The broker's own clock now, in milliseconds, as far as this computer knows it.
+    now_ms: Box<dyn Fn() -> i64 + Send + Sync>,
+    /// The wait when the header is missing or unreadable, in milliseconds.
+    fallback_ms: u64,
+}
+
 pub struct HttpClient {
     agent: RoutedAgent,
     base: String,
@@ -259,6 +272,7 @@ pub struct HttpClient {
     scrubber: Scrubber,
     limiter: RateLimiter,
     sleeper: Box<Sleeper>,
+    reset_hint: Option<ResetHint>,
 }
 
 impl HttpClient {
@@ -279,7 +293,28 @@ impl HttpClient {
             scrubber,
             limiter: RateLimiter::new(min_gap),
             sleeper: Box::new(std::thread::sleep),
+            reset_hint: None,
         }
+    }
+
+    /// For a broker that sends no `Retry-After` but names, in `header`, the Unix time in
+    /// milliseconds at which a blocked allowance comes back. A rate-limited answer then carries
+    /// the wait until that time (measured with `now_ms`, the broker's own clock), or
+    /// `fallback_ms` when the header is missing or unreadable, so a caller waits as long as the
+    /// broker said and a read is not repeated into the block.
+    #[must_use]
+    pub fn with_reset_header(
+        mut self,
+        header: &'static str,
+        fallback_ms: u64,
+        now_ms: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
+        self.reset_hint = Some(ResetHint {
+            header,
+            now_ms: Box::new(now_ms),
+            fallback_ms,
+        });
+        self
     }
 
     /// Replaces how retries wait, so tests do not.
@@ -344,7 +379,11 @@ impl HttpClient {
         for attempt in 0..READ_ATTEMPTS {
             match self.once(method, path, query, payload, false) {
                 Ok(value) => return Ok(value),
-                Err(error) if error.is_transient() && attempt + 1 < READ_ATTEMPTS => {
+                Err(error)
+                    if error.is_transient()
+                        && attempt + 1 < READ_ATTEMPTS
+                        && !waits_longer_than_a_read_may(&error) =>
+                {
                     let wait = retry_wait(&error, attempt, jitter_seed());
                     last = Some(error);
                     (self.sleeper)(wait);
@@ -480,7 +519,8 @@ impl HttpClient {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(|seconds| seconds.saturating_mul(1000));
+            .map(|seconds| seconds.saturating_mul(1000))
+            .or_else(|| self.reset_wait(&response, status));
         let text = match response
             .body_mut()
             .with_config()
@@ -517,6 +557,25 @@ impl HttpClient {
             });
         }
         Err(self.status_error(method, path, status, retry_after, &text, write))
+    }
+
+    /// The wait a rate-limited answer states in the broker's own reset header, if the client was
+    /// told to look for one.
+    fn reset_wait(&self, response: &ureq::http::Response<ureq::Body>, status: u16) -> Option<u64> {
+        let hint = self.reset_hint.as_ref()?;
+        if !matches!(status, 418 | 429) {
+            return None;
+        }
+        let reset = response
+            .headers()
+            .get(hint.header)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<i64>().ok());
+        let wait = match reset {
+            Some(at) => u64::try_from(at.saturating_sub((hint.now_ms)())).unwrap_or(0),
+            None => hint.fallback_ms,
+        };
+        Some(wait.min(MAX_RESET_WAIT_MS))
     }
 
     fn detail(&self, method: &str, path: &str, status: u16, note: &str) -> String {
@@ -679,6 +738,16 @@ fn without_signature(text: &str) -> String {
     out
 }
 
+/// A broker that says to come back later than a read may wait is not asked again meanwhile: the
+/// repeats would land inside the block, and the caller is told when to try.
+fn waits_longer_than_a_read_may(error: &BrokerError) -> bool {
+    matches!(
+        error.kind,
+        ErrorKind::RateLimited { retry_after_ms: Some(ms) }
+            if Duration::from_millis(ms) > MAX_RETRY_WAIT
+    )
+}
+
 fn retry_wait(error: &BrokerError, attempt: usize, random: u32) -> Duration {
     if let ErrorKind::RateLimited {
         retry_after_ms: Some(ms),
@@ -835,6 +904,81 @@ mod tests {
         assert_eq!(http.get("/x", &[]).unwrap()["ok"], 1);
         assert_eq!(server.request_count(), 2);
         assert_eq!(waits.lock().unwrap().as_slice(), [Duration::from_secs(3)]);
+    }
+
+    #[test]
+    fn a_wait_longer_than_a_read_may_take_is_reported_and_not_repeated_into() {
+        // Retry-After of a minute: asking again after five seconds would land inside the block.
+        let server = MockServer::start(|_| Reply::json(429, "{}").with_header("Retry-After", "60"));
+        let waits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&waits);
+        let http = client(&server).with_sleeper(move |d| recorded.lock().unwrap().push(d));
+        let error = http.get("/x", &[]).unwrap_err();
+        assert_eq!(
+            error.kind,
+            ErrorKind::RateLimited {
+                retry_after_ms: Some(60_000)
+            }
+        );
+        assert_eq!(server.request_count(), 1, "not asked again meanwhile");
+        assert!(waits.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_reset_time_in_a_header_becomes_the_wait_measured_on_the_brokers_clock() {
+        // The broker's clock reads 1_000_000; its allowance returns at 1_045_000.
+        let server =
+            MockServer::start(|_| Reply::json(429, "{}").with_header("x-reset-at", "1045000"));
+        let http = client(&server).with_reset_header("x-reset-at", 60_000, || 1_000_000);
+        let error = http.get("/x", &[]).unwrap_err();
+        assert_eq!(
+            error.kind,
+            ErrorKind::RateLimited {
+                retry_after_ms: Some(45_000)
+            }
+        );
+        assert_eq!(server.request_count(), 1);
+        // A write is never repeated either way, and carries the same wait.
+        let error = http.post("/x", &serde_json::json!({})).unwrap_err();
+        assert_eq!(
+            error.kind,
+            ErrorKind::RateLimited {
+                retry_after_ms: Some(45_000)
+            }
+        );
+        assert_eq!(server.request_count(), 2);
+    }
+
+    #[test]
+    fn a_missing_unreadable_or_absurd_reset_header_is_a_bounded_wait() {
+        for (header, expected) in [
+            (None, 60_000),
+            (Some("soon"), 60_000),
+            // Already past: no wait to speak of, and never negative.
+            (Some("5"), 0),
+            // A header that says tomorrow is not believed for longer than half an hour.
+            (Some("99999999999999"), 30 * 60 * 1000),
+        ] {
+            let server = MockServer::start(move |_| match header {
+                Some(value) => Reply::json(429, "{}").with_header("x-reset-at", value),
+                None => Reply::json(429, "{}"),
+            });
+            let http = client(&server).with_reset_header("x-reset-at", 60_000, || 1_000_000);
+            let error = http.get("/x", &[]).unwrap_err();
+            assert_eq!(
+                error.kind,
+                ErrorKind::RateLimited {
+                    retry_after_ms: Some(expected)
+                },
+                "{header:?}"
+            );
+        }
+        // A client that was not told to look is unchanged: no hint, so the read is repeated.
+        let server =
+            MockServer::start(|_| Reply::json(429, "{}").with_header("x-reset-at", "1045000"));
+        let http = client(&server).with_sleeper(|_| {});
+        assert!(http.get("/x", &[]).is_err());
+        assert_eq!(server.request_count(), READ_ATTEMPTS);
     }
 
     #[test]
