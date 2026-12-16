@@ -380,7 +380,8 @@ impl FakeBitvavo {
                     side: order.side.clone(),
                     amount: (after - before).to_string(),
                     price: order.price.clone().unwrap_or_else(|| PRICE.to_owned()),
-                    time_ms: now + i64::try_from(n).unwrap_or(0),
+                    // Never in the future: a list asked for "up to now" must contain it.
+                    time_ms: now,
                 };
                 state.trades.push(trade);
             }
