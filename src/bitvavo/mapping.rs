@@ -211,13 +211,28 @@ pub fn update_body(
 }
 
 /// What an order's `status` says, and the reason to show when it ended without a fill. A status
-/// this crate does not know is `Unknown`, which is treated as still working.
+/// this crate does not know is `Unknown`, which is treated as still working, and says so in its
+/// reason.
+///
+/// The documented statuses are `new`, `awaitingTrigger`, `partiallyFilled`, `filled`, `canceled`
+/// and `expired`. Older ones and other clients' sources (ccxt, the Go client) also name how an
+/// order was cancelled: `canceledAuction`, `canceledSelfTradePrevention`, `canceledIOC`,
+/// `canceledFOK`, `canceledMarketProtection`, `canceledPostOnly`. Each of them is a final state,
+/// and so is any status Bitvavo adds in the same family, so every status that starts with
+/// `canceled` is a cancellation: reading one as still working would leave a dead order in the book
+/// for ever.
 pub fn status(text: &str, restatement: Option<&str>) -> (OrderStatus, Option<String>) {
     match text {
         // A stop that has not triggered is working: it is in the market's books of triggers.
         "new" | "partiallyFilled" | "awaitingTrigger" => (OrderStatus::Open, None),
         "filled" => (OrderStatus::Filled, None),
-        "canceled" | "cancelled" => (OrderStatus::Cancelled, restatement.and_then(reason_of)),
+        "cancelled" => (OrderStatus::Cancelled, restatement.and_then(reason_of)),
+        _ if text.starts_with("canceled") => (
+            OrderStatus::Cancelled,
+            restatement
+                .and_then(reason_of)
+                .or_else(|| cancel_reason(text)),
+        ),
         "expired" => (
             OrderStatus::Expired,
             restatement.and_then(reason_of).or_else(|| {
@@ -231,7 +246,49 @@ pub fn status(text: &str, restatement: Option<&str>) -> (OrderStatus, Option<Str
             OrderStatus::Failed,
             Some("Bitvavo rejected the order.".to_owned()),
         ),
-        _ => (OrderStatus::Unknown, None),
+        other => (OrderStatus::Unknown, Some(unknown_status_reason(other))),
+    }
+}
+
+/// The reason a `canceled...` status names, where it names one.
+fn cancel_reason(status: &str) -> Option<String> {
+    Some(
+        match status {
+            "canceledIOC" => {
+                "Bitvavo cancelled what was left of the immediate-or-cancel order."
+            }
+            "canceledFOK" => {
+                "Bitvavo cancelled the fill-or-kill order because it could not be filled in full."
+            }
+            "canceledAuction" => "Bitvavo cancelled the order when the market went into an auction.",
+            "canceledSelfTradePrevention" => {
+                "Bitvavo cancelled the order to stop it trading with another order of this account."
+            }
+            "canceledMarketProtection" => "Bitvavo's market protection cancelled the order.",
+            "canceledPostOnly" => {
+                "A post-only order was cancelled because it would have filled at once."
+            }
+            _ => return None,
+        }
+        .to_owned(),
+    )
+}
+
+/// What to show for a status this crate does not know: the order is treated as working until a
+/// status it does know arrives, and the word Bitvavo used is kept (cleaned, because it is
+/// Bitvavo's) so that a new status is noticed.
+fn unknown_status_reason(status: &str) -> String {
+    let word: String = status
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(40)
+        .collect();
+    if word.is_empty() {
+        "Bitvavo gave this order no status, so it is shown as still working.".to_owned()
+    } else {
+        format!(
+            "Bitvavo gave this order a status this application does not know ({word}), so it is shown as still working."
+        )
     }
 }
 
@@ -300,7 +357,7 @@ pub fn order_from(dto: &OrderDto, market: Option<&str>) -> Option<LiveOrder> {
         return None;
     }
     let side = side_from(&dto.side)?;
-    let quote = market.split_once('-').map_or("", |(_, quote)| quote);
+    let (base, quote) = market.split_once('-').unwrap_or(("", ""));
     let (status, reason) = status(&dto.status, dto.restatement_reason.as_deref());
     let (order_type, stop_direction) = order_type(&dto.order_type, side);
     let size = match (opt_decimal(&dto.amount), opt_decimal(&dto.amount_quote)) {
@@ -312,13 +369,13 @@ pub fn order_from(dto: &OrderDto, market: Option<&str>) -> Option<LiveOrder> {
     let filled_value = opt_decimal(&dto.filled_amount_quote).unwrap_or(Decimal::ZERO);
     let average =
         (filled > Decimal::ZERO && filled_value > Decimal::ZERO).then(|| filled_value / filled);
-    // The fee is in the market's quote asset; one in another asset is not added to it.
-    let fee = match dto.fee_currency.as_deref() {
-        Some(currency) if !currency.is_empty() && !currency.eq_ignore_ascii_case(quote) => {
-            Decimal::ZERO
-        }
-        _ => opt_decimal(&dto.fee_paid).unwrap_or(Decimal::ZERO),
-    };
+    let fee = fee_in_quote(
+        &dto.fee_paid,
+        dto.fee_currency.as_deref(),
+        base,
+        quote,
+        average,
+    );
     let stop_order = is_stop(&dto.order_type);
     Some(LiveOrder {
         id: OrderId::new(compound_id(&market, &dto.order_id)),
@@ -371,18 +428,22 @@ pub fn fill_from(dto: &TradeDto, side: Side) -> Option<LiveFill> {
     if dto.id.is_empty() || !is_uuid(&dto.order_id) {
         return None;
     }
-    let quote = market.split_once('-').map_or("", |(_, quote)| quote);
-    // The fee is known only once the trade has settled, and is in the quote asset.
-    let fee = match dto.fee_currency.as_deref() {
-        Some(currency) if !currency.eq_ignore_ascii_case(quote) => Decimal::ZERO,
-        _ => opt_decimal(&dto.fee).unwrap_or(Decimal::ZERO),
-    };
+    let (base, quote) = market.split_once('-').unwrap_or(("", ""));
+    let price = opt_decimal(&dto.price).filter(|price| *price > Decimal::ZERO)?;
+    // The fee is known only once the trade has settled.
+    let fee = fee_in_quote(
+        &dto.fee,
+        dto.fee_currency.as_deref(),
+        base,
+        quote,
+        Some(price),
+    );
     Some(LiveFill {
         id: dto.id.clone(),
         order_id: OrderId::new(compound_id(&market, &dto.order_id)),
         product: ProductId::new(market),
         side,
-        price: opt_decimal(&dto.price).filter(|price| *price > Decimal::ZERO)?,
+        price,
         size: opt_decimal(&dto.amount).filter(|size| *size > Decimal::ZERO)?,
         fee,
         liquidity: dto.taker.map(|taker| {
@@ -394,6 +455,34 @@ pub fn fill_from(dto: &TradeDto, side: Side) -> Option<LiveFill> {
         }),
         time_ms: value_ms(&dto.timestamp)?,
     })
+}
+
+/// A fee as an amount of the market's quote asset, which is what this crate's fees are in.
+///
+/// Bitvavo charges the fee in the quote asset (EUR) except where it takes it out of what was
+/// bought: a market buy of BTC-EUR may carry its fee in BTC. A fee in the market's base asset is
+/// converted with `price`, the price it was charged at (the fill's own, or an order's average); a
+/// fee in any other asset, or in the base asset where no price is known, cannot be added to a
+/// quote amount and is left out as `0`, which is how this crate says a fee is not known (the
+/// reducer keeps the larger fee of two copies of a fill, so a later one that is known replaces
+/// it). A fee with no currency is read as in the quote asset.
+fn fee_in_quote(
+    fee: &Option<String>,
+    currency: Option<&str>,
+    base: &str,
+    quote: &str,
+    price: Option<Decimal>,
+) -> Decimal {
+    let fee = opt_decimal(fee).unwrap_or(Decimal::ZERO);
+    match currency.filter(|currency| !currency.is_empty()) {
+        None => fee,
+        Some(currency) if currency.eq_ignore_ascii_case(quote) => fee,
+        Some(currency) if !base.is_empty() && currency.eq_ignore_ascii_case(base) => price
+            .filter(|price| *price > Decimal::ZERO)
+            .and_then(|price| fee.checked_mul(price))
+            .unwrap_or(Decimal::ZERO),
+        Some(_) => Decimal::ZERO,
+    }
 }
 
 /// 10 to the minus `decimals`: the smallest step of an amount with that many decimals.
@@ -687,7 +776,46 @@ mod tests {
         let (expired, reason) = status("expired", None);
         assert_eq!(expired, OrderStatus::Expired);
         assert!(reason.is_some());
-        assert_eq!(status("somethingNew", None).0, OrderStatus::Unknown);
+        let (new, reason) = status("somethingNew", None);
+        assert_eq!(new, OrderStatus::Unknown);
+        assert!(
+            reason.unwrap().contains("somethingNew"),
+            "a status that is not known is shown, not hidden"
+        );
+        // Whatever the word, it is cleaned before it is shown.
+        let (_, odd) = status("bad status\n<x>", None);
+        assert!(odd.unwrap().contains("(badstatusx)"));
+    }
+
+    /// Bitvavo's other cancellation statuses (named by the Go client and ccxt; the documentation
+    /// lists only `canceled`) are final: read as working they would stay in the book for ever.
+    #[test]
+    fn every_status_that_starts_with_canceled_is_a_cancellation() {
+        for text in [
+            "canceledIOC",
+            "canceledFOK",
+            "canceledAuction",
+            "canceledSelfTradePrevention",
+            "canceledMarketProtection",
+            "canceledPostOnly",
+            // One Bitvavo has not added yet.
+            "canceledSomethingNew",
+        ] {
+            let (state, _) = status(text, None);
+            assert_eq!(state, OrderStatus::Cancelled, "{text}");
+            assert!(!state.is_working(), "{text}");
+        }
+        assert!(
+            status("canceledIOC", None)
+                .1
+                .unwrap()
+                .contains("immediate-or-cancel")
+        );
+        // The restatement reason, when there is one, is the better explanation.
+        let (_, reason) = status("canceledIOC", Some("cancelOnSelfTradePrevention"));
+        assert!(reason.unwrap().contains("another order of this account"));
+        // A status only looks like a cancellation when it starts with the word.
+        assert_eq!(status("notCanceled", None).0, OrderStatus::Unknown);
     }
 
     fn order_dto(extra: Value) -> OrderDto {
@@ -749,7 +877,7 @@ mod tests {
         let order = order_from(
             &order_dto(
                 json!({"orderType": "market", "amount": null, "amountQuote": "100",
-                "price": null, "status": "filled", "feeCurrency": "BTC"}),
+                "price": null, "status": "filled", "feeCurrency": "XYZ"}),
             ),
             None,
         )
@@ -760,8 +888,44 @@ mod tests {
         assert_eq!(
             order.fees,
             Decimal::ZERO,
-            "a fee in another asset is not added to euros"
+            "a fee in an unrelated asset is not added to euros, and is not known"
         );
+    }
+
+    /// A market buy may take its fee out of what it bought (bitcoin-dca reads a `feePaid` in BTC
+    /// from a BTC-EUR market buy in production). Counting that as 0 would understate every fee of
+    /// such an order; it is the fee in the base asset times the price it was charged at.
+    #[test]
+    fn a_fee_in_the_base_asset_is_worth_its_price_in_the_quote_asset() {
+        // 0.5 BTC bought for 2500 EUR (an average of 5000), fee 0.001 BTC: 5 EUR.
+        let order = order_from(
+            &order_dto(json!({"orderType": "market", "amount": null, "amountQuote": "2500",
+                "price": null, "status": "filled", "feePaid": "0.001", "feeCurrency": "BTC"})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(order.fees, d("5.000"));
+        // The currency is compared without regard to case.
+        let lower = order_from(
+            &order_dto(json!({"feePaid": "0.001", "feeCurrency": "btc"})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(lower.fees, d("5.000"));
+        // Nothing filled, so there is no price to convert with: not known, not made up.
+        let nothing = order_from(
+            &order_dto(json!({"feePaid": "0.001", "feeCurrency": "BTC", "filledAmount": "0",
+                "filledAmountQuote": "0"})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(nothing.fees, Decimal::ZERO);
+        // The quote asset, and no currency at all, are taken as they are.
+        let euros = order_from(&order_dto(json!({"feePaid": "6.25", "feeCurrency": "EUR"})), None)
+            .unwrap();
+        assert_eq!(euros.fees, d("6.25"));
+        let bare = order_from(&order_dto(json!({"feeCurrency": null})), None).unwrap();
+        assert_eq!(bare.fees, d("6.25"));
     }
 
     #[test]
@@ -886,6 +1050,30 @@ mod tests {
     }
 
     #[test]
+    fn a_trade_fee_in_the_base_asset_is_converted_at_the_trades_price() {
+        // 0.005 BTC at 5000.1 EUR; a fee of 0.00001 BTC is 0.050001 EUR.
+        let mut base_fee = trade_dto("buy", Some(true));
+        base_fee.fee = Some("0.00001".into());
+        base_fee.fee_currency = Some("BTC".into());
+        assert_eq!(
+            fill_from(&base_fee, Side::Buy).unwrap().fee,
+            d("0.050001"),
+            "a market buy's fee in BTC is no zero"
+        );
+        // A fee in the quote asset is untouched, and one in a third asset is unknown (0), which
+        // a later copy of the fill with a fee in euros replaces (the reducer keeps the larger).
+        let mut third = trade_dto("buy", Some(true));
+        third.fee_currency = Some("XYZ".into());
+        assert_eq!(fill_from(&third, Side::Buy).unwrap().fee, Decimal::ZERO);
+        assert_eq!(
+            fill_from(&trade_dto("buy", Some(true)), Side::Buy)
+                .unwrap()
+                .fee,
+            d("0.03")
+        );
+    }
+
+    #[test]
     fn an_unreadable_trade_is_no_fill() {
         let mut no_price = trade_dto("buy", Some(true));
         no_price.price = Some("0".into());
@@ -897,7 +1085,7 @@ mod tests {
         no_order.order_id = "x".into();
         assert!(fill_from(&no_order, Side::Buy).is_none());
         let mut other_fee = trade_dto("buy", Some(true));
-        other_fee.fee_currency = Some("BTC".into());
+        other_fee.fee_currency = Some("XYZ".into());
         assert_eq!(fill_from(&other_fee, Side::Buy).unwrap().fee, Decimal::ZERO);
         let mut unsettled = trade_dto("buy", Some(true));
         unsettled.fee = None;
