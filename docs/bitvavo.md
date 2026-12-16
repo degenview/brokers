@@ -65,7 +65,13 @@ key).
 
 The timestamp must be inside the window of Bitvavo's clock, so it is this computer's clock plus
 the offset measured against `GET /v2/time` when connecting (middle of the exchange against the
-answer). A test with a clock an hour wrong proves requests are still accepted.
+answer). A test with a clock an hour wrong proves requests are still accepted. The offset is
+measured again when it is older than five minutes, and whenever Bitvavo refuses a request for its
+time (302, 303 and 304, HTTP 403): that is a clock problem, never a revoked key, so it is not
+reported as an authentication error. A read is then repeated once with the new offset; a write is
+never repeated, and ends as refused with the message that the clock was out (nothing was placed).
+Times kept on this computer's clock (the `since` of a client-id lookup) are converted to Bitvavo's
+before they are compared with its lists.
 
 The WebSocket authenticates with `{"action": "authenticate", "key", "signature", "timestamp",
 "window"}`, the signature over `timestamp + "GET" + "/v2/websocket"`, made again on every
@@ -156,9 +162,28 @@ fingerprint shows nothing of the key. The unconfirmed-order journal is scoped to
 * Anything else on a write (a 5xx, a timeout, 109 "may or may not have succeeded", a reply that
   cannot be read, a reused client id) is **`OutcomeUnknown`**: the order is looked up by client id,
   never sent again. A reply to a create that has no uuid for `orderId` is unknown too.
-* **Rate limit.** 429 with code 105 blocks the key for a minute; a read waits (60 s when Bitvavo gives no
-  `Retry-After`, capped by the shared client's longest wait), a write is reported and never repeated. The adapter
+* **Rate limit.** 429 with code 105 blocks the key until the time in the `bitvavo-ratelimit-resetat`
+  header (Unix ms; Bitvavo sends no `Retry-After`; a minute when the header is missing). A read
+  waits for it only if that is short; a longer wait is returned as a rate limit with the wait
+  (`retry_after_ms`), which the runtime honours, rather than held inside a sync. A 105 is not
+  retried inside a read more than the shared client allows. A write is never repeated. The adapter
   keeps at least 150 ms between requests.
+* **Finding an order by client id** (`find_submission`, which has the market) never answers "not found" unless it read
+  everything it could be in. It asks `GET /order` with market and `clientOrderId`, then the open
+  orders, then the market's orders newest first back to two minutes before the time the order was
+  made (on Bitvavo's clock), up to ten pages of 1000. "Not found" needs: every page readable, every
+  row's client id readable, and the last page either short or reaching the start of the window.
+  A failed read, a row whose client id cannot be read, an order that is ours but cannot be read,
+  a page that cannot be walked back (a full page of one millisecond) or more than ten pages are all
+  `OutcomeUnknown`: the order stays unconfirmed and is not sent again. A 240 from `GET /order` is
+  not an answer (see Known limits).
+* **Paging** of order history and fills reads each market from the same time and merges them: the
+  page holds only rows newer than the highest point to which any market is complete, so a busy
+  market is never skipped by a quiet one. The cursor is that time and the ids already shown at
+  exactly it (`t:<ms>:<ids>`), and every market is asked from one millisecond past it, so it makes
+  no difference whether Bitvavo's `end` includes its limit. A page of only repeats is read again at
+  1000; more than 1000 rows at one millisecond in one market ends the list rather than looping.
+  Trade requests span 23 hours 59 minutes, under the documented 24 hours.
 
 ## The account stream
 
@@ -196,8 +221,11 @@ fingerprint shows nothing of the key. The unconfirmed-order journal is scoped to
 * **Weights.** `ordersOpen` without a market 100, with one 5; `/balance` 5; `/orders` and `/trades`
   5 each and *requiring* `market`; `/account/fees` 1; the order endpoints 1 (from the
   documentation's weight lines).
-* **`/trades` window.** That a request spanning more than 24 hours is refused, and whether `end` is
-  inclusive. The adapter never asks for more than a day and dedups across pages by fill id.
+* **`/trades` window.** That a request spanning more than 24 hours is refused (the documentation says
+  `end` "cannot be more than 24 hours after" `start`, which may include exactly 24 hours: requests
+  span a minute less), and whether `end` is inclusive (paging asks for one millisecond more and
+  drops what was shown, so it does not matter). `orderIdFrom/To` and `tradeIdFrom/To` are not used:
+  their meaning is undocumented, so paging is by time and ids.
 * **`PUT` keeps the order id.** The documentation says the order is updated; if Bitvavo answers
   with a different id it is followed.
 * **The REST trade `side`** (taker's or order's; the two pages of the documentation disagree).
@@ -207,6 +235,29 @@ fingerprint shows nothing of the key. The unconfirmed-order journal is scoped to
   `canceled` (Bitvavo may cancel before answering).
 * **`awaitingTrigger`, `restatementReason` values and the stop-limit parameters** are read from the
   documentation's enumerations.
+
+## Known limits
+
+Found in review, and left as they are (none can place an order twice or lose one):
+
+* **`GET /order` may answer 240 for a finished order.** The documentation words the code "does not
+  exist or is no longer active". A 240 is therefore never taken as "not placed"; the lists are read.
+* **A rate-limited write ends as `OutcomeUnknown`.** A write is sent once; a 429 on it is reported
+  with its wait, and the order is looked up by client id, which is safe.
+* **Request weight.** A sync reads `ordersOpen` (100 without a market), balances (5) and, per
+  market, orders and trades (5 each), against 1000 a minute for the key; a sync of many markets is
+  paced by the runtime. The stream's ping assumption (that Bitvavo answers a WebSocket ping) is not
+  verified.
+* **Public calls are counted per IP** (not per key) and shared with whatever else on this computer
+  reads Bitvavo's market data, such as the application's charts; a 15-minute block applies to the
+  address, not the key.
+* **A fee in another currency shows as 0.** Only a fee in the market's quote currency is added to
+  `fees`; a trade not yet settled has no fee at first and the fee is learned when it settles (a
+  repeat of the fill with a larger fee updates the fill instead of being dropped).
+* **Stop-limit is offered even if the market's `orderTypes` lack `stopLossLimit`.** Bitvavo refuses
+  it (237 or 238), which is reported as a refusal.
+* **One failed read in a sync loses the others.** A sync reads several lists; the runtime, not the
+  adapter, decides to drop the whole sync on a failure of one. Not changed here.
 
 ## What could not be tested live
 
@@ -227,7 +278,9 @@ day boundary; and read `GET /v2/trades` for a span over 24 hours to see what Bit
 * **`operatorId`.** Always `1`. If Bitvavo ever distinguishes operators, orders placed by this
   crate cannot be told from the user's own in its web app.
 * **Finding an order across markets.** `find_by_client_id` with no market scans the open orders and
-  the history of the markets known; an order placed elsewhere and finished is not found.
+  the history of the markets known (up to eight, the ones seen most recently first); an order placed
+  elsewhere and finished is not found, and a lookup that stops there is not conclusive about
+  markets it did not read.
 * **Fills in a market never seen.** As above; a history import would need the user to name the
   markets.
 * **Keyword.** The crate's keywords are limited to five by a test; `kraken` was dropped from the
