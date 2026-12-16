@@ -371,6 +371,12 @@ impl HttpClient {
         self.once("PATCH", path, &[], Payload::Json(body), true)
     }
 
+    /// A signed PUT with a JSON body that **changes state**. Never retried; every failure to
+    /// complete it is reported as [`HttpClient::post`] reports it.
+    pub fn put(&self, path: &str, body: &Value) -> Result<Value> {
+        self.once("PUT", path, &[], Payload::Json(body), true)
+    }
+
     /// A signed DELETE that **changes state**, with no body. Never retried; every failure to
     /// complete it is reported as [`HttpClient::post`] reports it. A 204 is `Value::Null`.
     pub fn delete(&self, path: &str) -> Result<Value> {
@@ -639,12 +645,16 @@ fn error_fields(body: &str) -> (Option<String>, Option<String>) {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    let number = |key: &str| map.get(key).and_then(Value::as_i64).map(|n| n.to_string());
+    // A broker that sends its number as `errorCode` and its words as `error` (`{"errorCode": 205,
+    // "error": "Invalid parameter: price"}`): the words are the message, not the code.
+    if let Some(code) = number("errorCode").or_else(|| text("errorCode")) {
+        return (text("error").or_else(|| text("message")), Some(code));
+    }
     // A code may be text (`UNAUTHENTICATED`) or a number (`-2010`).
-    let code = text("code").or_else(|| text("error")).or_else(|| {
-        map.get("code")
-            .and_then(Value::as_i64)
-            .map(|n| n.to_string())
-    });
+    let code = text("code")
+        .or_else(|| text("error"))
+        .or_else(|| number("code"));
     (
         text("message")
             .or_else(|| text("msg"))
@@ -975,6 +985,20 @@ mod tests {
     }
 
     #[test]
+    fn a_put_carries_its_json_body_and_is_never_repeated() {
+        let server = MockServer::start(|_| Reply::json(500, "{}"));
+        let error = client(&server)
+            .put("/order", &serde_json::json!({"amount": "1"}))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::OutcomeUnknown);
+        let seen = server.requests();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "PUT");
+        assert_eq!(seen[0].header("content-type"), Some("application/json"));
+        assert!(seen[0].body.contains("\"amount\":\"1\""));
+    }
+
+    #[test]
     fn redirects_are_not_followed() {
         let server = MockServer::start(|_| {
             Reply::json(302, "{}").with_header("Location", "http://127.0.0.1:1/elsewhere")
@@ -1201,5 +1225,16 @@ mod route_tests {
             without_signature("GET /x?a=1&signature=0123abcdEF9 bad uri, signature=ff"),
             "GET /x?a=1&signature=… bad uri, signature=…"
         );
+    }
+
+    #[test]
+    fn a_numeric_error_code_is_the_code_and_the_words_beside_it_are_the_message() {
+        let (message, code) =
+            error_fields(r#"{"errorCode":205,"error":"Invalid parameter: price"}"#);
+        assert_eq!(code.as_deref(), Some("205"));
+        assert_eq!(message.as_deref(), Some("Invalid parameter: price"));
+        let (message, code) = error_fields(r#"{"errorCode":"E1","message":"no"}"#);
+        assert_eq!(code.as_deref(), Some("E1"));
+        assert_eq!(message.as_deref(), Some("no"));
     }
 }
