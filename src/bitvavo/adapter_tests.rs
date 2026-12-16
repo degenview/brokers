@@ -230,6 +230,32 @@ fn a_write_refused_for_its_time_is_not_sent_again_and_is_a_refusal_not_a_bad_key
 }
 
 #[test]
+fn a_rate_limit_without_the_header_is_waited_out_until_its_text_says() {
+    let exchange = BitvavoExchange::start();
+    let connection = connect(&exchange);
+    exchange.rest.with_state(|s| {
+        s.rate_limit_next = 1;
+        s.rate_limit_reset_in_ms = 25_000;
+        s.rate_limit_time_in_text_only = true;
+    });
+    let before = count(&exchange, "GET /v2/balance");
+    let error = connection.balances().unwrap_err();
+    let ErrorKind::RateLimited {
+        retry_after_ms: Some(wait),
+    } = error.kind
+    else {
+        panic!("{error:?}");
+    };
+    // About 25 s: the time in the text, not the minute that is used when nothing says.
+    assert!((20_000..=26_000).contains(&wait), "{wait}");
+    assert_eq!(
+        count(&exchange, "GET /v2/balance"),
+        before + 1,
+        "no repeat into the block"
+    );
+}
+
+#[test]
 fn a_rate_limit_is_waited_out_until_bitvavo_says_and_not_asked_into() {
     let exchange = BitvavoExchange::start();
     let connection = connect(&exchange);
@@ -689,6 +715,41 @@ fn a_cancel_is_a_request_and_what_the_order_became_is_read_when_it_cannot_be_can
         .rest
         .with_state(|s| s.cancel_queries.last().cloned().unwrap());
     assert!(query.contains(&format!("market={OTHER_MARKET}")), "{query}");
+}
+
+#[test]
+fn an_order_that_is_not_active_is_found_gone_by_code_233_as_by_240() {
+    let exchange = BitvavoExchange::start();
+    exchange.rest.with_state(|s| s.not_active_is_233 = true);
+    let connection = connect(&exchange);
+    let draft = limit(MARKET, Side::Buy, "0.001", "49950");
+
+    // Cancelled, then cancelled again: gone, and what became of it is read, as for 240.
+    let id = place(connection.as_ref(), &draft, 1);
+    connection.cancel(std::slice::from_ref(&id)).unwrap();
+    let results = connection.cancel(std::slice::from_ref(&id)).unwrap();
+    assert_eq!(results[0].outcome, CancelOutcome::NotFound);
+
+    // Filled before the cancel arrived: said so, not "refused".
+    let filled = place(connection.as_ref(), &draft, 2);
+    exchange.rest.set_order(&raw(&filled), "FILLED", "0.001");
+    let results = connection.cancel(std::slice::from_ref(&filled)).unwrap();
+    assert_eq!(results[0].outcome, CancelOutcome::AlreadyFilled);
+
+    // An edit of an order that has finished is "no such open order", not a refusal of the change.
+    let open = place(connection.as_ref(), &draft, 3);
+    let order = connection.order(&open).unwrap();
+    exchange.rest.set_order(&raw(&open), "FILLED", "0.001");
+    let error = connection
+        .amend(
+            &order,
+            &OrderChange {
+                price: Some(d("49960")),
+                ..OrderChange::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
 }
 
 #[test]
@@ -1307,6 +1368,83 @@ fn an_error_on_the_stream_ends_the_connection_with_its_code_and_a_new_one_is_mad
             .all(|e| !matches!(e, StreamEvent::Orders { .. })),
         "nothing that was not an order was made into one"
     );
+    handle.stop();
+}
+
+#[test]
+fn a_refused_subscription_is_a_failed_stream_and_never_a_connected_one() {
+    use crate::model::events::StreamEvent;
+    let exchange = BitvavoExchange::start();
+    // As if Bitvavo did not take `"markets": "*"` (the specification allows it; no client was found
+    // that sends it, and it was not tried with a key): 205, "Invalid parameter".
+    exchange
+        .stream
+        .refuse_subscriptions(205, "Invalid parameter: markets");
+    let connection = connect(&exchange);
+    let sink = Arc::new(Collect::default());
+    let mut handle = connection.open_stream(sink.clone()).unwrap();
+    wait_for("the failure", || {
+        sink.0.lock().unwrap().iter().any(|e| {
+            matches!(e, StreamEvent::Disconnected { reason }
+                if reason.contains("205") && reason.contains("subscription"))
+        })
+    });
+    // It is tried again, and fails again, and is never reported as live without events.
+    wait_for("a second attempt", || exchange.stream.connections() >= 2);
+    assert!(
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| !matches!(e, StreamEvent::Connected)),
+        "a stream whose subscription failed must not be reported as connected"
+    );
+    let sent = exchange.stream.requests();
+    assert_eq!(sent[1]["action"], "subscribe");
+    assert_eq!(sent[1]["channels"][0]["markets"], "*");
+    handle.stop();
+}
+
+#[test]
+fn a_stream_that_is_told_an_order_was_cancelled_by_ioc_shows_it_cancelled() {
+    use crate::model::events::StreamEvent;
+    let exchange = BitvavoExchange::start();
+    let connection = connect(&exchange);
+    let sink = Arc::new(Collect::default());
+    let mut handle = connection.open_stream(sink.clone()).unwrap();
+    wait_for("the stream to be live", || {
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Connected))
+    });
+    let id = place(
+        connection.as_ref(),
+        &limit(MARKET, Side::Buy, "0.001", "49950"),
+        1,
+    );
+    // The order's own frame, with the status Bitvavo's older clients know for an IOC that did not
+    // fill in full.
+    let mut frame = exchange.rest.with_state(|s| {
+        let order = s.orders.iter().find(|o| raw(&id) == o.id).expect("order");
+        serde_json::json!({
+            "orderId": order.id, "clientOrderId": order.client_id, "market": order.market,
+            "created": order.created_ms, "updated": order.updated_ms, "side": "buy",
+            "orderType": "limit", "amount": "0.001", "amountRemaining": "0.001",
+            "price": "49950", "filledAmount": "0", "filledAmountQuote": "0", "timeInForce": "IOC"
+        })
+    });
+    frame["status"] = serde_json::json!("canceledIOC");
+    exchange.stream.push_order(&frame);
+    wait_for("the order to be shown cancelled", || {
+        sink.0.lock().unwrap().iter().any(|e| match e {
+            StreamEvent::Orders { orders, .. } => orders
+                .iter()
+                .any(|o| o.id == id && o.status == OrderStatus::Cancelled),
+            _ => false,
+        })
+    });
     handle.stop();
 }
 

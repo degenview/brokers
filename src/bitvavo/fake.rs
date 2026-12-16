@@ -102,6 +102,12 @@ pub struct State {
     /// How long after the request the 429 says the allowance returns (`bitvavo-ratelimit-resetat`),
     /// in milliseconds.
     pub rate_limit_reset_in_ms: i64,
+    /// Answer an update or a cancel of an order that is not active with code 233 ("Order must be
+    /// active ...", as ccxt reports) and status 400, instead of 240 and 404.
+    pub not_active_is_233: bool,
+    /// Say the time only in the text ("The ban expires at <ms>."), as Bitvavo words a 105, and
+    /// leave the header out.
+    pub rate_limit_time_in_text_only: bool,
     /// Orders whose client id a list shows as a number, so that it cannot be read.
     pub unreadable_client_ids: Vec<String>,
     /// A list's `end` leaves out the row at exactly that time (Bitvavo's documents do not say
@@ -360,6 +366,16 @@ impl FakeBitvavo {
             if state.rate_limit_next > 0 {
                 state.rate_limit_next -= 1;
                 // Bitvavo sends no Retry-After: it names the time the counter resets.
+                let resets_at = SystemClock.now_ms() + state.rate_limit_reset_in_ms;
+                if state.rate_limit_time_in_text_only {
+                    return refusal(
+                        429,
+                        105,
+                        &format!(
+                            "Your IP or API key has been banned for not respecting the rate limit. The ban expires at {resets_at}."
+                        ),
+                    );
+                }
                 return refusal(429, 105, "Rate limit exceeded. Try again in a minute.")
                     .with_header(
                         "bitvavo-ratelimit-resetat",
@@ -708,6 +724,13 @@ fn update(state: &mut State, request: &RecordedRequest) -> Reply {
         Err(reply) => return reply,
     };
     if !is_working(&state.orders[index].status) {
+        if state.not_active_is_233 {
+            return refusal(
+                400,
+                233,
+                "Order must be active (status new or partiallyFilled) to allow updating/cancelling.",
+            );
+        }
         return refusal(404, 240, "No order found. The order is not open.");
     }
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -745,6 +768,11 @@ fn cancel(state: &mut State, query: &HashMap<String, String>) -> Reply {
             announce(state, &state.orders[index]);
             Reply::json(200, json!({"orderId": state.orders[index].id}).to_string())
         }
+        Ok(_) if state.not_active_is_233 => refusal(
+            400,
+            233,
+            "Order must be active (status new or partiallyFilled) to allow updating/cancelling.",
+        ),
         Ok(_) => refusal(404, 240, "No order found. The order is no longer active."),
         Err(reply) => reply,
     }
@@ -860,6 +888,8 @@ struct StreamInner {
     outbox: Mutex<VecDeque<String>>,
     /// Stop reading and writing altogether (a dead feed: not even a pong comes back).
     frozen: AtomicBool,
+    /// Answer every subscription with this error (code, text) instead of subscribing.
+    subscribe_error: Mutex<Option<(i64, String)>>,
 }
 
 impl FakeStream {
@@ -928,6 +958,12 @@ impl FakeStream {
     /// Closes every open connection (the client should reconnect).
     pub fn drop_connections(&self) {
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// From now on, refuse every subscription with this error code and text.
+    pub fn refuse_subscriptions(&self, code: i64, text: &str) {
+        *self.inner.subscribe_error.lock().expect("subscribe_error") =
+            Some((code, text.to_owned()));
     }
 
     /// From now on, say nothing and read nothing: no answer, no pong.
@@ -1007,7 +1043,10 @@ fn serve_socket(stream: std::net::TcpStream, inner: &StreamInner) {
                             }
                         }
                         Some("subscribe") => {
-                            let message = if authorized {
+                            let refusal = inner.subscribe_error.lock().expect("subscribe_error").clone();
+                            let message = if let Some((code, text)) = refusal {
+                                json!({"action": "subscribe", "errorCode": code, "error": text})
+                            } else if authorized {
                                 listening = true;
                                 json!({"event": "subscribed",
                                     "subscriptions": {"account": [MARKET, OTHER_MARKET]}})

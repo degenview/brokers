@@ -121,7 +121,12 @@ pub(super) fn auth_message(login: &Login) -> String {
     .to_string()
 }
 
-/// The subscription to the account's order updates, in every market.
+/// The subscription to the account's order updates, in every market. Bitvavo's AsyncAPI
+/// specification (`accountSubscriptionRequest`) says: "You can subscribe to all currently listed
+/// markets. Instead of an array of markets, use `*` as the value: `"markets": "*"`." No open-source
+/// client was found that sends it (they list the markets), and it was not tried with a key, so a
+/// refusal of it is reported as the failure it is (see `failure_at`), and an answer that does not
+/// list the account channel is a failure too: the stream is never "connected" without events.
 pub(super) fn subscribe_message() -> String {
     json!({"action": "subscribe", "channels": [{"name": "account", "markets": "*"}]}).to_string()
 }
@@ -211,9 +216,22 @@ fn session(
                 backoff.reset();
                 sink.event(StreamEvent::Connected);
             }
-            Handled::Failed(reason) => return Ended::Failed(reason),
+            // What failed is told by where it happened: a refused subscription is a stream that
+            // never opens (it is never "connected" without events), and it says so.
+            Handled::Failed(reason) => return Ended::Failed(failure_at(stage, &reason)),
             _ => {}
         }
+    }
+}
+
+/// A failure reason with the step it happened in.
+fn failure_at(stage: Stage, reason: &str) -> String {
+    match stage {
+        Stage::Authenticating => format!("authentication failed: {reason}"),
+        Stage::Subscribing => {
+            format!("the subscription to the account's order updates failed: {reason}")
+        }
+        Stage::Live => reason.to_owned(),
     }
 }
 
@@ -338,6 +356,8 @@ mod tests {
             ("partiallyFilled", OrderStatus::Open),
             ("filled", OrderStatus::Filled),
             ("canceled", OrderStatus::Cancelled),
+            // An immediate-or-cancel order that did not fill in full ends so, and is not working.
+            ("canceledIOC", OrderStatus::Cancelled),
             ("expired", OrderStatus::Expired),
         ] {
             assert_eq!(handle(&update(status), Stage::Live, &sink), Handled::Done);
