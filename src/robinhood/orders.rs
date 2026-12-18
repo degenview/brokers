@@ -25,8 +25,8 @@ use crate::model::types::{
 use crate::model::validate::funds_shortfall;
 
 const DAY_MS: i64 = 86_400_000;
-/// How far back the open orders are looked for beyond those Robinhood lists by state: an order in
-/// a state its filter cannot name (partly filled) is found if it changed within this.
+/// Besides asking for every working state by name, orders changed this lately are read, so one
+/// whose state no filter answers is still found.
 const RECENT_MS: i64 = 7 * DAY_MS;
 /// How far back a list of fills with no start reaches.
 const FILLS_LOOKBACK_MS: i64 = 30 * DAY_MS;
@@ -97,25 +97,45 @@ impl RobinhoodConnection {
             .ok_or_else(|| unreadable("an estimate"))?;
         let price = draft.working_price().unwrap_or(market);
         let value = price * size;
+        // Robinhood's own fee and total are for a trade at its price now: a market order.
+        let at_market = matches!(draft.kind, OrderKind::Market { .. });
+        let stated = |amount: &Value| decimal(amount).filter(|_| at_market);
         let fee = match self.tier {
-            Tier::Fee => decimal(&row.fee_ratio).map(|ratio| (value * ratio).round_dp(2)),
+            Tier::Fee => stated(&row.est_fee)
+                .or_else(|| decimal(&row.fee_ratio).map(|ratio| (value * ratio).round_dp(2))),
             Tier::Spread => None,
         };
         let total = match draft.side {
-            Side::Buy => value + fee.unwrap_or(Decimal::ZERO),
-            Side::Sell => value - fee.unwrap_or(Decimal::ZERO),
+            Side::Buy => {
+                stated(&row.est_total_cost).unwrap_or_else(|| value + fee.unwrap_or(Decimal::ZERO))
+            }
+            Side::Sell => stated(&row.est_total_credit)
+                .unwrap_or_else(|| value - fee.unwrap_or(Decimal::ZERO)),
         };
 
         let mut problems = Vec::new();
         if draft.side == Side::Buy && lock(&self.sell_only).contains(draft.product.as_str()) {
             problems.push(problem("This market only accepts sales right now."));
         }
-        if let Some(short) = funds_shortfall(&spec, draft, &self.balances()?, Some(market)) {
+        let balances = self.balances()?;
+        let short = match draft.side {
+            // A buy has to cover the fee as well.
+            Side::Buy => {
+                let available: Decimal = balances
+                    .iter()
+                    .filter(|balance| balance.asset == spec.quote)
+                    .map(|balance| balance.available)
+                    .sum();
+                (available < total).then(|| (spec.quote.clone(), total, available))
+            }
+            Side::Sell => funds_shortfall(&spec, draft, &balances, Some(market))
+                .map(|short| (short.asset, short.needed, short.available)),
+        };
+        if let Some((asset, needed, available)) = short {
             problems.push(problem(format!(
-                "Not enough {}: {} needed, {} available.",
-                short.asset,
-                short.needed.normalize(),
-                short.available.normalize()
+                "Not enough {asset}: {} needed, {} available.",
+                needed.normalize(),
+                available.normalize()
             )));
         }
         let quote = self.quote(&draft.product)?;
@@ -145,7 +165,18 @@ impl RobinhoodConnection {
         client_id: &ClientOrderId,
     ) -> Result<PlacedOrder> {
         let body = order_body(draft, client_id)?;
-        let answer = self.api.place(&self.tier.place(&self.account), &body)?;
+        let answer = self
+            .api
+            .place(&self.tier.place(&self.account), &body)
+            .map_err(|mut error| {
+                if self.tier == Tier::Fee && error.kind == ErrorKind::Permission {
+                    error.user_text = "Robinhood did not let this key place an order with fee \
+                        tiers. Enable that action for the key, or connect again choosing orders \
+                        without fee tiers."
+                        .to_owned();
+                }
+                error
+            })?;
         let id = answer
             .get("id")
             .and_then(Value::as_str)
@@ -232,20 +263,27 @@ impl RobinhoodConnection {
 
     pub(super) fn do_open_orders(&self) -> Result<Vec<LiveOrder>> {
         let recent = iso_time(self.clock.now_ms() - RECENT_MS);
-        let filters: [[(&str, &str); 1]; 3] = [
-            [("state", "open")],
-            [("state", "pending")],
-            [("updated_at_start", &recent)],
-        ];
+        // Version 2's state filter cannot name a partly filled order; version 1's can, and its list
+        // is of every account, so each row says which.
+        let mut rows = self.orders_where(&[("state", "open")])?;
+        rows.extend(self.orders_where(&[("state", "pending")])?);
+        rows.extend(
+            rows_of::<OrderDto>(
+                self.api
+                    .list(api::ORDERS_V1, &[("state", "partially_filled")])?,
+            )
+            .into_iter()
+            .filter(|row| {
+                row.account_number
+                    .as_ref()
+                    .is_none_or(|account| *account == self.account)
+            }),
+        );
+        rows.extend(self.orders_where(&[("updated_at_start", &recent)])?);
         let mut open = BTreeMap::new();
-        for filter in &filters {
-            for row in self.orders_where(filter)? {
-                let Some(order) = order_from(&row) else {
-                    continue;
-                };
-                // The last read wins, so one that finished between two reads is not left open.
-                open.insert(order.id.as_str().to_owned(), order);
-            }
+        for order in rows.iter().filter_map(order_from) {
+            // The last read wins, so one that finished between two reads is not left open.
+            open.insert(order.id.as_str().to_owned(), order);
         }
         Ok(open
             .into_values()
@@ -310,7 +348,21 @@ impl RobinhoodConnection {
                 let row = self.api.read(&path, &[("account_number", &self.account)])?;
                 (vec![row], None)
             }
-            None => self.api.page(api::ORDERS, &query, cursor)?,
+            // The window is read whole: a list of orders says nothing about when each filled, so
+            // the newest fill can be on any page of it.
+            None => {
+                let mut rows = Vec::new();
+                let mut next = cursor.map(str::to_owned);
+                for _ in 0..api::MAX_PAGES {
+                    let (page, after) = self.api.page(api::ORDERS, &query, next.as_deref())?;
+                    rows.extend(page);
+                    next = after;
+                    if next.is_none() {
+                        break;
+                    }
+                }
+                (rows, next)
+            }
         };
         let mut items: Vec<LiveFill> = rows_of::<OrderDto>(rows)
             .iter()
@@ -328,12 +380,40 @@ impl RobinhoodConnection {
         since_ms: i64,
     ) -> Result<Option<LiveOrder>> {
         let start = iso_time(since_ms.saturating_sub(LOOKUP_SKEW_MS).max(0));
-        // Every page is read: an order is only said to be missing once the whole list was.
-        Ok(self
-            .orders_where(&[("created_at_start", &start)])?
-            .iter()
-            .find(|row| row.client_order_id.as_deref() == Some(client_id.as_str()))
-            .and_then(order_from))
+        // Every page is read: an order is only said to be missing once the whole list was, and
+        // each of its rows was seen to be another order. "Missing" clears the record of an order.
+        let rows = self.api.list(
+            api::ORDERS,
+            &[
+                ("account_number", &self.account),
+                ("created_at_start", &start),
+            ],
+        )?;
+        let mut unsure = false;
+        for row in rows {
+            let listed = row.get("client_order_id").and_then(Value::as_str);
+            let ours = listed == Some(client_id.as_str());
+            if listed.is_some() && !ours {
+                continue;
+            }
+            let order = serde_json::from_value::<OrderDto>(row).ok();
+            match (ours, order) {
+                (true, order) => {
+                    return order
+                        .as_ref()
+                        .and_then(order_from)
+                        .map(Some)
+                        .ok_or_else(|| unreadable("an order"));
+                }
+                // Read whole, and it carries no client id: not one of ours.
+                (false, Some(_)) => {}
+                (false, None) => unsure = true,
+            }
+        }
+        if unsure {
+            return Err(unreadable("a list of orders"));
+        }
+        Ok(None)
     }
 }
 

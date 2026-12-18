@@ -121,8 +121,15 @@ mod tests {
     fn the_descriptor_is_real_money_unchecked_and_asks_for_two_secrets() {
         assert!(DESCRIPTOR.real_money && DESCRIPTOR.experimental);
         assert_eq!(DESCRIPTOR.id.as_str(), "robinhood");
-        assert_eq!(DESCRIPTOR.credential_fields.len(), 2);
-        assert!(DESCRIPTOR.credential_fields.iter().all(|f| f.secret));
+        let secrets: Vec<_> = DESCRIPTOR
+            .credential_fields
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(secrets, ["api_key", "private_key"]);
+        // Which order action the key has is chosen, with a default, so it is never missing.
+        assert_eq!(DESCRIPTOR.credential_fields.len(), 3);
         assert_eq!(DESCRIPTOR.client_id.max_len, 36);
         assert!(!DESCRIPTOR.client_id.idempotent);
         assert_eq!(DESCRIPTOR.market_source, "robinhood");

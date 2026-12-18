@@ -1,9 +1,11 @@
 //! The adapter against the fake exchange, both with fee tiers and without.
 
+use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Robinhood;
+use super::descriptor::{FIELD_ORDERS, ORDERS_WITHOUT_FEE_TIERS};
 use super::fake::{ACCOUNT, FakeRobinhood, MARKET, credentials};
 use crate::adapter::{Broker, Connection, Env, StreamTiming, SystemClock};
 use crate::error::ErrorKind;
@@ -375,4 +377,118 @@ fn a_cancel_that_cannot_go_on_does_not_send_the_rest() {
         .expect_err("nothing was done");
     assert_eq!(error.kind, ErrorKind::Auth);
     assert_eq!(exchange.requests().len(), sent + 1, "one write, not two");
+}
+
+/// "Not listed" clears the record of an order, so it is only said of a list read whole.
+#[test]
+fn an_order_is_not_called_missing_while_a_row_of_the_list_cannot_be_read() {
+    let exchange = FakeRobinhood::start(true);
+    let connection = connect(&exchange);
+    let client = ClientOrderId::new("c-1");
+
+    // Ours, but unreadable.
+    exchange.with_state(|s| s.odd_rows = vec![json!({"client_order_id": "c-1"})]);
+    assert!(connection.find_by_client_id(&client, 0).is_err());
+    // Unreadable, and it says nothing of whose it is.
+    exchange.with_state(|s| s.odd_rows = vec![json!({"id": 7})]);
+    assert!(connection.find_by_client_id(&client, 0).is_err());
+    // Another order's, however odd: ours is still missing.
+    exchange.with_state(|s| s.odd_rows = vec![json!({"client_order_id": "c-2"})]);
+    assert!(
+        connection
+            .find_by_client_id(&client, 0)
+            .expect("a lookup")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_partly_filled_order_stays_open_however_old_it_is() {
+    for fee_tiers in [true, false] {
+        let exchange = FakeRobinhood::start(fee_tiers);
+        let connection = connect(&exchange);
+        let placed = connection
+            .place(
+                &limit(Side::Buy, "0.001", "50000"),
+                &ClientOrderId::new("c-1"),
+            )
+            .expect("placed");
+        exchange.set_order(placed.order_id.as_str(), "OPEN", "0.0004");
+        exchange.with_state(|s| {
+            s.orders[0].created_ms -= 30 * 86_400_000;
+            s.orders[0].updated_ms -= 8 * 86_400_000;
+        });
+        let open = connection.open_orders().expect("open");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].filled_size, d("0.0004"));
+    }
+}
+
+/// A key may place orders with fee tiers or without, and Robinhood does not say which.
+#[test]
+fn a_key_that_places_without_fee_tiers_previews_and_places_that_way() {
+    let exchange = FakeRobinhood::start(true);
+    exchange.with_state(|s| s.forbid_fee_tier_orders = true);
+    let draft = limit(Side::Buy, "0.001", "50000");
+    let refused = connect(&exchange)
+        .place(&draft, &ClientOrderId::new("c-1"))
+        .expect_err("not with fee tiers");
+    assert_eq!(refused.kind, ErrorKind::Permission);
+    assert!(refused.user_text.contains("without fee tiers"), "{refused}");
+
+    let env = Env::default()
+        .with_clock(Arc::new(SystemClock))
+        .with_loopback_base_url(exchange.url())
+        .with_request_gap(Duration::from_millis(1));
+    let chosen = credentials().with(FIELD_ORDERS, ORDERS_WITHOUT_FEE_TIERS);
+    let connection = Robinhood.connect(&chosen, &env).expect("connects");
+    let before = used(&exchange, "/api/v2/crypto/trading/estimated_price/");
+    let preview = connection.preview(&draft).expect("a preview");
+    assert_eq!(preview.fees, None);
+    connection
+        .place(&draft, &ClientOrderId::new("c-2"))
+        .expect("placed");
+    assert_eq!(
+        used(&exchange, "/api/v2/crypto/trading/estimated_price/"),
+        before
+    );
+    assert_eq!(exchange.with_state(|s| s.orders.len()), 1);
+}
+
+#[test]
+fn a_fill_on_a_later_page_of_orders_is_listed() {
+    let exchange = FakeRobinhood::start(true);
+    let connection = connect(&exchange);
+    let first = connection
+        .place(
+            &limit(Side::Buy, "0.001", "50000"),
+            &ClientOrderId::new("c-1"),
+        )
+        .expect("placed");
+    connection
+        .place(
+            &limit(Side::Buy, "0.001", "40000"),
+            &ClientOrderId::new("c-2"),
+        )
+        .expect("placed");
+    exchange.set_order(first.order_id.as_str(), "FILLED", "0.001");
+    // The newest order comes first, so the filled one is on the second page.
+    exchange.with_state(|s| s.page_size = 1);
+    let fills = connection
+        .fills(&FillFilter::default(), None)
+        .expect("fills");
+    assert_eq!(fills.items.len(), 1);
+    assert_eq!(fills.next_cursor, None);
+}
+
+#[test]
+fn a_buy_has_to_cover_its_fee() {
+    let exchange = FakeRobinhood::start(true);
+    let connection = connect(&exchange);
+    // 9,950 of the 10,000 available, and 84.58 of fee on top.
+    let preview = connection
+        .preview(&market(Side::Buy, "0.199"))
+        .expect("a preview");
+    assert_eq!(preview.order_total, Some(d("10034.58")));
+    assert!(!preview.is_acceptable(), "{:?}", preview.problems);
 }

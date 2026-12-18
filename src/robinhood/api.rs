@@ -13,14 +13,18 @@ use crate::http::HttpClient;
 /// The longest Robinhood text that is repeated in an error.
 const ECHO_LIMIT: usize = 200;
 /// The most pages a list is followed for.
-const MAX_PAGES: usize = 20;
+pub const MAX_PAGES: usize = 20;
 
 pub const ACCOUNTS: &str = "/api/v2/crypto/trading/accounts/";
 pub const HOLDINGS: &str = "/api/v2/crypto/trading/holdings/";
 pub const ORDERS: &str = "/api/v2/crypto/trading/orders/";
 
-/// Which of the two versions of the API an account trades through: version 2 for an account that
-/// reports a fee tier, version 1 (a spread in the price, no fee) for one that does not.
+/// Version 1's order list, the one whose state filter can ask for partly filled orders.
+pub const ORDERS_V1: &str = "/api/v1/crypto/trading/orders/";
+
+/// Which of the two versions of the API a session trades through: version 2 for an account that
+/// reports a fee tier, version 1 (a spread in the price, no fee) for one that does not, or whose
+/// key is said to place orders without fee tiers only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tier {
     Fee,
@@ -54,14 +58,14 @@ impl Tier {
     pub fn place(self, account: &str) -> String {
         match self {
             Self::Fee => format!("{ORDERS}?account_number={account}"),
-            Self::Spread => "/api/v1/crypto/trading/orders/".to_owned(),
+            Self::Spread => ORDERS_V1.to_owned(),
         }
     }
 
     pub fn cancel(self, order: &str) -> String {
         match self {
             Self::Fee => format!("{ORDERS}{order}/cancel/"),
-            Self::Spread => format!("/api/v1/crypto/trading/orders/{order}/cancel/"),
+            Self::Spread => format!("{ORDERS_V1}{order}/cancel/"),
         }
     }
 }

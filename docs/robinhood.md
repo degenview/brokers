@@ -31,8 +31,9 @@ computer. The documentation's published example is reproduced by a test in `sign
 Robinhood serves a version 1 (the spread is in the price) and a version 2 (fee tiers, "for
 eligible jurisdictions"). An account whose listing carries `fee_tier_status` uses version 2 for
 markets, prices, estimates, placing and cancelling; any other account uses version 1 for those.
-Accounts, holdings and orders are read through version 2 for both, as the documentation says all
-reads are.
+A key that may only place orders without fee tiers uses version 1 too: that is chosen when
+connecting, before anything is previewed. Accounts, holdings and orders are read through version 2
+for both, as the documentation says all reads are, except the partly filled orders (below).
 
 ## What Robinhood does not have, and what stands in
 
@@ -43,7 +44,7 @@ reads are.
 | Editing an order | Refused (`native_edit = false`); no cancel-and-replace. |
 | A list of fills | The executions inside each order. They have no id, so one is made from the order, time, size and price; `fee_charged` is shared among them by size. |
 | Buying power held by open orders | Only what can be spent is reported for US dollars (`held` is 0). |
-| Key permissions | Not stated. A key without the trading permission is refused when it places an order. |
+| Key permissions | Not stated. A key without the trading permission is refused when it places an order. Placing with fee tiers and without are separate actions, so the connect form asks which one the key has. |
 
 Order types: market (size in the asset), limit and stop-limit, `gtc` or `gfd`. A buy stop triggers
 rising and a sell stop falling; the other direction cannot be expressed and is refused. No
@@ -67,17 +68,25 @@ with the order, and neither body is read. The order's own state says when it is 
 ## Inferred (untested)
 
 * The account to trade is the first that is not `deactivated` and not `is_api_tradable: false`.
-* `partially_filled` orders are working orders. The state filter cannot ask for them, so open
-  orders are those listed as `open` and `pending`, plus any working one changed in the last 7 days.
+* `partially_filled` orders are working orders. Version 2's state filter cannot ask for them, so
+  open orders are those version 2 lists as `open` and `pending`, those version 1 lists as
+  `partially_filled` (whatever their age), and any working one changed in the last 7 days.
+* Version 1's order list holds orders placed through either version, and a key that may read
+  orders may read both lists.
 * A version 1 market's smallest order is `min_order_size`; a version 2 market's is the dollar
   `min_order_amount` and one size step.
 * A version 2 price carries no time and is taken as of the answer.
-* The estimate's fee is `fee_ratio` times the value of the order.
+* A market order's fee and total are the estimate's `est_fee` and `est_total_cost` (a sale's,
+  `est_total_credit`). A limit order's are `fee_ratio` times its value at the limit price.
 * A buy stop triggers when the price rises to it and a sell stop when it falls to it.
 * Every listed order carries its `client_order_id`, as the specification says. A lost order is
   looked up by it.
 * A change becomes visible no more than 5 minutes behind a newer one.
 * `updated_at_start` and `created_at_start` take ISO 8601 times.
+* A list of orders says nothing about when each filled, so fills read every page of the orders
+  changed in the window (up to 20 pages of 100, then a cursor).
+* An order is called missing only when every row of the list was seen to be another order; a row
+  that cannot be read and names no client id fails the lookup, and the record stays.
 
 ## What could not be tested live
 

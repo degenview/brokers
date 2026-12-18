@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::BASE_URL;
 use super::api::{self, Api, Tier};
-use super::descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_PRIVATE_KEY};
+use super::descriptor::{
+    DESCRIPTOR, FIELD_API_KEY, FIELD_ORDERS, FIELD_PRIVATE_KEY, ORDERS_WITHOUT_FEE_TIERS,
+};
 use super::mapping::{is_sell_only, spec_from};
 use super::signer::RobinhoodSigner;
 use super::stream;
@@ -86,7 +88,8 @@ impl RobinhoodConnection {
             Arc::clone(env.network()),
         )));
         let account = Self::account_of(&api)?;
-        let tier = if account.fee_tier_status.is_object() {
+        let without = credentials.get(FIELD_ORDERS) == Some(ORDERS_WITHOUT_FEE_TIERS);
+        let tier = if account.fee_tier_status.is_object() && !without {
             Tier::Fee
         } else {
             Tier::Spread

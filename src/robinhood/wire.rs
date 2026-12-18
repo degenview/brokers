@@ -73,9 +73,16 @@ pub struct QuoteDto {
     pub ask: Value,
     #[serde(default)]
     pub timestamp: Option<String>,
-    /// Version 2's estimate only: the fee as a fraction of the value traded.
+    /// Version 2's estimate only: the fee as a fraction of the value traded, the fee itself, and
+    /// what a market order of the asked size costs (a buy) or returns (a sale) after it.
     #[serde(default)]
     pub fee_ratio: Value,
+    #[serde(default)]
+    pub est_fee: Value,
+    #[serde(default)]
+    pub est_total_cost: Value,
+    #[serde(default)]
+    pub est_total_credit: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +112,8 @@ pub struct OrderConfigDto {
 #[derive(Debug, Deserialize)]
 pub struct OrderDto {
     pub id: String,
+    #[serde(default)]
+    pub account_number: Option<String>,
     pub symbol: String,
     #[serde(default)]
     pub client_order_id: Option<String>,

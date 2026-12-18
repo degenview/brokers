@@ -61,6 +61,12 @@ pub struct State {
     pub orders: Vec<FakeOrder>,
     pub place_requests: usize,
     pub refused_signatures: usize,
+    /// The key may not place orders with fee tiers.
+    pub forbid_fee_tier_orders: bool,
+    /// Orders per page of a list; 0 for all at once.
+    pub page_size: usize,
+    /// Rows added as they are to every order list that asks for no state.
+    pub odd_rows: Vec<Value>,
     pub drop_reply_after_create: bool,
     pub refuse_create: bool,
     pub rate_limit_next: usize,
@@ -248,12 +254,17 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
     let path = request.path().to_owned();
     let get = request.method == "GET";
     let fee = state.fee_tiers;
-    // Version 1 has its own paths for markets, prices, placing and cancelling; an account without
-    // fee tiers must use them, and one with fee tiers version 2's.
-    let version = if fee { "v2" } else { "v1" };
+    // Version 1 has its own paths for markets, prices, placing and cancelling. An account without
+    // fee tiers has only those; one with fee tiers may use either.
+    let version = if fee && !path.starts_with("/api/v1/") {
+        "v2"
+    } else {
+        "v1"
+    };
+    let fee_path = version == "v2";
     let marketdata = format!("/api/{version}/crypto/marketdata/");
     let trading = format!("/api/{version}/crypto/trading/");
-    let estimate = if fee {
+    let estimate = if fee_path {
         format!("{trading}estimated_price/")
     } else {
         format!("{marketdata}estimated_price/")
@@ -281,10 +292,10 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
         })]);
     }
     if get && path == format!("{trading}trading_pairs/") {
-        return page(vec![pair_json(fee)]);
+        return page(vec![pair_json(fee_path)]);
     }
     if get && path == format!("{marketdata}best_bid_ask/") {
-        let row = if fee {
+        let row = if fee_path {
             json!({"symbol": MARKET, "bid": 49990.0, "ask": 50000.0})
         } else {
             json!({
@@ -297,10 +308,17 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
     }
     if get && path == estimate {
         let side = param(request, "side").unwrap_or_default();
-        let row = if fee {
+        let row = if fee_path {
+            let size = param(request, "quantity")
+                .and_then(|text| Decimal::from_str(text).ok())
+                .unwrap_or_default();
+            let value = size * Decimal::from(if side == "bid" { 49_990 } else { 50_000 });
+            let charge = (value * Decimal::new(85, 4)).round_dp(2);
             json!({
                 "symbol": MARKET, "side": side, "bid": BID, "ask": ASK,
-                "fee_ratio": 0.0085,
+                "fee_ratio": 0.0085, "est_fee": charge.to_string(),
+                "est_total_cost": (value + charge).to_string(),
+                "est_total_credit": (value - charge).to_string(),
             })
         } else {
             json!({
@@ -311,7 +329,13 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
         return ok(&json!({"results": [row]}));
     }
     if path == format!("{trading}orders/") && !get {
-        return create(state, request);
+        if fee_path && state.forbid_fee_tier_orders {
+            return error(403, "You do not have permission to perform this action.");
+        }
+        return create(state, request, fee_path);
+    }
+    if get && path == "/api/v1/crypto/trading/orders/" {
+        return list(state, request);
     }
     if get && path == "/api/v2/crypto/trading/orders/" {
         return list(state, request);
@@ -349,8 +373,8 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
     error(404, "Not found.")
 }
 
-fn create(state: &mut State, request: &RecordedRequest) -> Reply {
-    if state.fee_tiers && param(request, "account_number") != Some(ACCOUNT) {
+fn create(state: &mut State, request: &RecordedRequest, fee_path: bool) -> Reply {
+    if fee_path && param(request, "account_number") != Some(ACCOUNT) {
         return error(400, "account_number is required.");
     }
     let Ok(body) = serde_json::from_str::<Value>(&request.body) else {
@@ -383,7 +407,9 @@ fn create(state: &mut State, request: &RecordedRequest) -> Reply {
 }
 
 fn list(state: &mut State, request: &RecordedRequest) -> Reply {
-    if param(request, "account_number") != Some(ACCOUNT) {
+    // Version 1's list takes no account.
+    let version_2 = request.path().starts_with("/api/v2/");
+    if version_2 && param(request, "account_number") != Some(ACCOUNT) {
         return error(400, "account_number is required.");
     }
     // The order poll, and only it, asks for pages of this size.
@@ -410,9 +436,24 @@ fn list(state: &mut State, request: &RecordedRequest) -> Reply {
         .filter(|o| after("created_at_start", o.created_ms))
         .filter(|o| after("updated_at_start", o.updated_ms))
         .rev()
-        .map(|o| order_json(state, o))
-        .collect();
-    page(rows)
+        .map(|o| order_json(state, o));
+    let odd = state
+        .odd_rows
+        .iter()
+        .filter(|_| param(request, "state").is_none())
+        .cloned();
+    let rows: Vec<Value> = rows.chain(odd).collect();
+    let from = param(request, "cursor")
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or(0);
+    let size = match state.page_size {
+        0 => rows.len(),
+        size => size,
+    };
+    let next = (from + size < rows.len())
+        .then(|| format!("https://fake{}?cursor={}", request.path(), from + size));
+    let results: Vec<Value> = rows.into_iter().skip(from).take(size).collect();
+    ok(&json!({"next": next, "previous": null, "results": results}))
 }
 
 /// The fake behind the shared conformance scenarios.
