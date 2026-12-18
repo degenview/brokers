@@ -436,6 +436,15 @@ impl HttpClient {
         self.once("DELETE", path, &[], Payload::None, true)
     }
 
+    /// A signed POST with no body that **changes state** and whose success is its status alone:
+    /// what a 2xx says (plain text, nothing) is not read. Never retried; every failure is reported
+    /// as [`HttpClient::post`] reports it.
+    pub fn post_accepted(&self, path: &str) -> Result<()> {
+        self.send("POST", path, &[], Payload::None, true)
+            .map(|_| ())
+    }
+
+    /// One exchange whose successful reply is JSON.
     fn once(
         &self,
         method: &str,
@@ -444,6 +453,41 @@ impl HttpClient {
         payload: Payload<'_>,
         write: bool,
     ) -> Result<Value> {
+        let (status, text) = self.send(method, path, query, payload, write)?;
+        // 204 No Content (as a cancel is answered) carries no JSON, and that is not an
+        // unreadable reply. A 200 with nothing in it still is: it was meant to say something.
+        if status == 204 && text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|_| {
+            let detail = self.detail(method, path, status, "body is not JSON");
+            if write {
+                // The broker answered success and we cannot read what it said: it may well
+                // have acted. Never "not sent".
+                BrokerError::new(
+                    ErrorKind::OutcomeUnknown,
+                    "The broker answered, but the reply could not be read. The order may have been placed.",
+                )
+                .with_detail(detail)
+            } else {
+                BrokerError::new(
+                    ErrorKind::Invalid,
+                    "The broker sent a reply that could not be read.",
+                )
+                .with_detail(detail)
+            }
+        })
+    }
+
+    /// Signs and sends one request: the status and body of a 2xx, or the error of anything else.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        payload: Payload<'_>,
+        write: bool,
+    ) -> Result<(u16, String)> {
         // Sign after the wait: a token's two minutes should not be spent queueing.
         self.limiter.wait();
         let own_query = query_string(query);
@@ -546,29 +590,7 @@ impl HttpClient {
         };
 
         if (200..300).contains(&status) {
-            // 204 No Content (as a cancel is answered) carries no JSON, and that is not an
-            // unreadable reply. A 200 with nothing in it still is: it was meant to say something.
-            if status == 204 && text.trim().is_empty() {
-                return Ok(Value::Null);
-            }
-            return serde_json::from_str(&text).map_err(|_| {
-                let detail = self.detail(method, path, status, "body is not JSON");
-                if write {
-                    // The broker answered success and we cannot read what it said: it may well
-                    // have acted. Never "not sent".
-                    BrokerError::new(
-                        ErrorKind::OutcomeUnknown,
-                        "The broker answered, but the reply could not be read. The order may have been placed.",
-                    )
-                    .with_detail(detail)
-                } else {
-                    BrokerError::new(
-                        ErrorKind::Invalid,
-                        "The broker sent a reply that could not be read.",
-                    )
-                    .with_detail(detail)
-                }
-            });
+            return Ok((status, text));
         }
         let retry_after = retry_after.or_else(|| self.reset_wait(status, reset_header, &text));
         Err(self.status_error(method, path, status, retry_after, &text, write))
@@ -885,6 +907,21 @@ mod tests {
                 .unwrap()
                 .starts_with("degenview-brokers/")
         );
+    }
+
+    #[test]
+    fn a_write_answered_by_its_status_reads_no_body_and_is_sent_once() {
+        for (status, expected) in [
+            (200, None),
+            (204, None),
+            (400, Some(ErrorKind::Rejected)),
+            (500, Some(ErrorKind::OutcomeUnknown)),
+        ] {
+            let server = MockServer::start(move |_| Reply::json(status, "Cancel was submitted"));
+            let answer = client(&server).post_accepted("/v/cancel/");
+            assert_eq!(answer.err().map(|e| e.kind), expected, "{status}");
+            assert_eq!(server.request_count(), 1, "{status}");
+        }
     }
 
     #[test]

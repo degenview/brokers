@@ -1,0 +1,86 @@
+# Robinhood adapter (crypto, US dollar markets)
+
+Trading **crypto** on **Robinhood** over its official Crypto Trading API
+(`https://trading.robinhood.com`, US accounts). Robinhood has no public API for stocks or options,
+and this adapter does not use the private endpoints of its apps. Not offered: transfers,
+deposits, withdrawals, and stop-market orders (`stop_loss`: they are shown and cancelled, not
+placed). Sources: Robinhood's documentation and the OpenAPI description inside it
+(`docs.robinhood.com/crypto/trading`, read 2026-12-18), its help article on the API, and the
+keyless calls below. Robinhood moves these; re-check before relying on a detail.
+
+**Experimental.** The descriptor says `experimental = true`, and the application shows the badge,
+until a key has been run through the first live run described under "What could not be tested
+live".
+
+**Nothing that needs an API key was run against the live service.** No Robinhood key exists for
+this project. The fake exchange in `src/robinhood/fake.rs` is *constructed, not observed*: it is
+written from the documentation and answers the way the documentation says Robinhood does. The
+conformance suite passing proves that this adapter and that fake agree, not that either agrees
+with Robinhood.
+
+## Signing
+
+The user makes an Ed25519 key pair, registers the public key at `robinhood.com/account/crypto`
+("Add key") and gets an API key (`rh-api-…`). Every request carries `x-api-key`, `x-timestamp`
+(seconds, valid for 30) and `x-signature`: the base64 signature over
+`api key + timestamp + path with query + method + body`. The private key never leaves the
+computer. The documentation's published example is reproduced by a test in `signer.rs`.
+
+## Two versions of the API
+
+Robinhood serves a version 1 (the spread is in the price) and a version 2 (fee tiers, "for
+eligible jurisdictions"). An account whose listing carries `fee_tier_status` uses version 2 for
+markets, prices, estimates, placing and cancelling; any other account uses version 1 for those.
+Accounts, holdings and orders are read through version 2 for both, as the documentation says all
+reads are.
+
+## What Robinhood does not have, and what stands in
+
+| Missing | Instead |
+| --- | --- |
+| Account stream | The orders changed since the last look are read every 5 seconds (12 of the 100 requests a minute allowed). Each change is reported once. |
+| Order preview | Worked out from `estimated_price`, and labelled an estimate. Checks: funds, holdings, sell-only, what the API cannot express. |
+| Editing an order | Refused (`native_edit = false`); no cancel-and-replace. |
+| A list of fills | The executions inside each order. They have no id, so one is made from the order, time, size and price; `fee_charged` is shared among them by size. |
+| Buying power held by open orders | Only what can be spent is reported for US dollars (`held` is 0). |
+| Key permissions | Not stated. A key without the trading permission is refused when it places an order. |
+
+Order types: market (size in the asset), limit and stop-limit, `gtc` or `gfd`. A buy stop triggers
+rising and a sell stop falling; the other direction cannot be expressed and is refused. No
+post-only, no market orders sized in dollars.
+
+## Orders are sent once
+
+A `client_order_id` (a UUID) goes with each order. Robinhood documents it "for idempotency" but
+says nothing about what a repeat answers, so it is not treated as idempotent: a lost reply is
+`OutcomeUnknown`, settled only by finding that id among the orders created since.
+
+A cancel is accepted when the status is a success; version 1 answers it in plain text, version 2
+with the order, and neither body is read. The order's own state says when it is cancelled.
+
+## Verified
+
+* The signing example in the documentation produces the documented signature.
+* Keyless calls against the live service (2026-12-18): without the three headers a request is
+  answered HTTP 400 with plain text naming them; with an unknown API key HTTP 401 with plain text.
+
+## Inferred (untested)
+
+* The account to trade is the first that is not `deactivated` and not `is_api_tradable: false`.
+* `partially_filled` orders are working orders. The state filter cannot ask for them, so open
+  orders are those listed as `open` and `pending`, plus any working one changed in the last 7 days.
+* A version 1 market's smallest order is `min_order_size`; a version 2 market's is the dollar
+  `min_order_amount` and one size step.
+* A version 2 price carries no time and is taken as of the answer.
+* The estimate's fee is `fee_ratio` times the value of the order.
+* `updated_at_start` and `created_at_start` take ISO 8601 times.
+
+## What could not be tested live
+
+First live run, with a small amount, in this order:
+
+1. Connect with a read-only key: account, balances, markets, a price.
+2. Compare the order history and fills with Robinhood's own.
+3. With trading enabled, place a limit buy far below the market; see it open; cancel it.
+4. Place the smallest market buy; compare its fill, fee and the holdings.
+5. Sell it back.
