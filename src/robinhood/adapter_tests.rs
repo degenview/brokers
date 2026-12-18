@@ -351,3 +351,28 @@ fn the_order_poll_reports_each_change_once() {
     stream.stop();
     assert_eq!(*reported.0.lock().unwrap(), ["Open", "Filled"]);
 }
+
+#[test]
+fn a_cancel_that_cannot_go_on_does_not_send_the_rest() {
+    let exchange = FakeRobinhood::start(true);
+    let connection = connect(&exchange);
+    let placed = connection
+        .place(
+            &limit(Side::Buy, "0.001", "50000"),
+            &ClientOrderId::new("c-1"),
+        )
+        .expect("placed");
+    let other = OrderId::new("00000000-0000-4000-8000-999999999999");
+    // The first cancel is answered; then the key stops working.
+    let first = connection
+        .cancel(std::slice::from_ref(&placed.order_id))
+        .expect("a cancel");
+    assert_eq!(first[0].outcome, CancelOutcome::Requested);
+    exchange.with_state(|s| s.revoked = true);
+    let sent = exchange.requests().len();
+    let error = connection
+        .cancel(&[placed.order_id.clone(), other])
+        .expect_err("nothing was done");
+    assert_eq!(error.kind, ErrorKind::Auth);
+    assert_eq!(exchange.requests().len(), sent + 1, "one write, not two");
+}

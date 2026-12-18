@@ -26,8 +26,9 @@ pub const POLL_PAGE: &str = "50";
 const INTERVAL_READS: u32 = 5;
 /// How far back the first poll looks: enough for a computer whose clock is off by minutes.
 const FIRST_LOOKBACK_MS: i64 = 6 * 60 * 1000;
-/// How much of what was already seen each poll asks for again, so that nothing falls between two.
-const OVERLAP_MS: i64 = 60 * 1000;
+/// How much of what was already seen each poll asks for again: a change that shows up late,
+/// behind a newer one, is still read. What it repeats is not reported twice.
+const OVERLAP_MS: i64 = 5 * 60 * 1000;
 /// How often the thread looks at its flags while it waits.
 const SLICE: Duration = Duration::from_millis(20);
 

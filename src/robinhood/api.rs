@@ -111,16 +111,20 @@ impl Api {
             query.push(("cursor", cursor));
         }
         let mut answer = self.read(path, &query)?;
-        let next = answer
-            .get("next")
-            .and_then(Value::as_str)
-            .and_then(cursor_of);
-        match answer.get_mut("results").map(Value::take) {
-            Some(Value::Array(rows)) => Ok((rows, next)),
-            _ => Err(BrokerError::new(
+        let unreadable = || {
+            BrokerError::new(
                 ErrorKind::Invalid,
                 "Robinhood sent a list that could not be read.",
-            )),
+            )
+        };
+        // A next page that cannot be asked for is an error: the rows so far are not the list.
+        let next = match answer.get("next") {
+            None | Some(Value::Null) => None,
+            Some(next) => Some(next.as_str().and_then(cursor_of).ok_or_else(unreadable)?),
+        };
+        match answer.get_mut("results").map(Value::take) {
+            Some(Value::Array(rows)) => Ok((rows, next)),
+            _ => Err(unreadable()),
         }
     }
 

@@ -117,8 +117,8 @@ impl RobinhoodConnection {
         })
     }
 
-    /// The account the API may trade, with its buying power as of now.
-    pub(super) fn account_of(api: &Api) -> Result<AccountDto> {
+    /// The first account the API may trade: the one a session is opened on.
+    fn account_of(api: &Api) -> Result<AccountDto> {
         let account = rows_of::<AccountDto>(api.list(api::ACCOUNTS, &[])?)
             .into_iter()
             .find(|a| a.is_api_tradable != Some(false) && a.status != "deactivated")
@@ -137,6 +137,19 @@ impl RobinhoodConnection {
         plain
             .then_some(account)
             .ok_or_else(|| unreadable("an account number"))
+    }
+
+    /// The session's account as it is now. Never another one, however the list is ordered.
+    fn current_account(&self) -> Result<AccountDto> {
+        rows_of::<AccountDto>(self.api.list(api::ACCOUNTS, &[])?)
+            .into_iter()
+            .find(|a| a.account_number == self.account)
+            .ok_or_else(|| {
+                BrokerError::new(
+                    ErrorKind::Permission,
+                    "Robinhood no longer lists this crypto account.",
+                )
+            })
     }
 
     fn pairs(&self, query: &[(&str, &str)]) -> Result<Vec<ProductSpec>> {
@@ -167,7 +180,7 @@ impl Connection for RobinhoodConnection {
     }
 
     fn balances(&self) -> Result<Vec<Balance>> {
-        let account = Self::account_of(&self.api)?;
+        let account = self.current_account()?;
         let id = AccountId::new(&account.account_number);
         let holdings: Vec<HoldingDto> = rows_of(
             self.api
@@ -309,7 +322,7 @@ impl Connection for RobinhoodConnection {
                 taker_rate: None,
             });
         }
-        let account = Self::account_of(&self.api)?;
+        let account = self.current_account()?;
         let status = &account.fee_tier_status;
         let rate = status.get("fee_ratio").and_then(decimal);
         Ok(FeeSummary {

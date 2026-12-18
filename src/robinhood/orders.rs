@@ -165,12 +165,23 @@ impl RobinhoodConnection {
 
     pub(super) fn do_cancel(&self, orders: &[OrderId]) -> Result<Vec<CancelResult>> {
         let mut results = Vec::with_capacity(orders.len());
+        let mut stopped = false;
         for id in orders {
-            let outcome = match self.cancel_one(id) {
-                Ok(outcome) => outcome,
-                // Nothing was asked yet, so the whole call failed; else what was asked is kept.
-                Err(error) if results.is_empty() => return Err(error),
-                Err(error) => CancelOutcome::Rejected(error.user_text),
+            let outcome = if stopped {
+                CancelOutcome::Rejected(
+                    "Not sent: an earlier cancel failed, so this one was not tried.".to_owned(),
+                )
+            } else {
+                match self.cancel_one(id) {
+                    Ok(outcome) => outcome,
+                    // Nothing was done yet: the whole request failed.
+                    Err(error) if results.is_empty() => return Err(error),
+                    // Earlier cancels were sent and answered: their results stand.
+                    Err(error) => {
+                        stopped = true;
+                        CancelOutcome::Rejected(error.user_text)
+                    }
+                }
             };
             results.push(CancelResult {
                 order_id: id.clone(),

@@ -73,6 +73,10 @@ with the order, and neither body is read. The order's own state says when it is 
   `min_order_amount` and one size step.
 * A version 2 price carries no time and is taken as of the answer.
 * The estimate's fee is `fee_ratio` times the value of the order.
+* A buy stop triggers when the price rises to it and a sell stop when it falls to it.
+* Every listed order carries its `client_order_id`, as the specification says. A lost order is
+  looked up by it.
+* A change becomes visible no more than 5 minutes behind a newer one.
 * `updated_at_start` and `created_at_start` take ISO 8601 times.
 
 ## What could not be tested live
