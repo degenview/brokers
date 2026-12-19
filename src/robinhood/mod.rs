@@ -36,7 +36,9 @@ use crate::model::types::ProductId;
 use crate::secret::Credentials;
 
 pub use connection::RobinhoodConnection;
-pub use descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_PRIVATE_KEY, ID};
+pub use descriptor::{
+    DESCRIPTOR, FIELD_API_KEY, FIELD_ORDERS, FIELD_PRIVATE_KEY, ID, ORDERS_WITHOUT_FEE_TIERS,
+};
 
 /// Where Robinhood's trading API lives.
 pub(crate) const BASE_URL: &str = "https://trading.robinhood.com";
