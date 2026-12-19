@@ -13,12 +13,18 @@ const SERVES_FOR_MS: i64 = 1_500;
 /// A market not asked for in this long is no longer named.
 const NAMED_FOR_MS: i64 = 6_000;
 
+/// One request: when it was made, the markets it named, and what it answered.
+struct Round {
+    at_ms: i64,
+    named: BTreeSet<String>,
+    answer: Result<BTreeMap<String, Quote>>,
+}
+
 #[derive(Default)]
 pub(super) struct Prices {
     /// The markets asked for lately, with when.
     asked: BTreeMap<String, i64>,
-    /// The last request: when, the markets it named, and what it answered.
-    last: Option<(i64, BTreeSet<String>, Result<BTreeMap<String, Quote>>)>,
+    last: Option<Round>,
 }
 
 impl Prices {
@@ -33,16 +39,19 @@ impl Prices {
     ) -> Result<Quote> {
         self.asked.insert(symbol.to_owned(), now_ms);
         self.asked.retain(|_, at| now_ms - *at < NAMED_FOR_MS);
-        let serves = self
-            .last
-            .as_ref()
-            .is_some_and(|(at, named, _)| now_ms - at < SERVES_FOR_MS && named.contains(symbol));
+        let serves = self.last.as_ref().is_some_and(|round| {
+            now_ms - round.at_ms < SERVES_FOR_MS && round.named.contains(symbol)
+        });
         if !serves {
             let names: Vec<&str> = self.asked.keys().map(String::as_str).collect();
             let answer = read(&names);
-            self.last = Some((now_ms, self.asked.keys().cloned().collect(), answer));
+            self.last = Some(Round {
+                at_ms: now_ms,
+                named: self.asked.keys().cloned().collect(),
+                answer,
+            });
         }
-        match self.last.as_ref().map(|(_, _, answer)| answer) {
+        match self.last.as_ref().map(|round| &round.answer) {
             Some(Ok(quotes)) => quotes.get(symbol).cloned().ok_or_else(unread),
             Some(Err(error)) => Err(error.clone()),
             None => Err(unread()),
