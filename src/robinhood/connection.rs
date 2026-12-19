@@ -3,7 +3,7 @@
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::BASE_URL;
@@ -12,6 +12,7 @@ use super::descriptor::{
     DESCRIPTOR, FIELD_API_KEY, FIELD_ORDERS, FIELD_PRIVATE_KEY, ORDERS_WITHOUT_FEE_TIERS,
 };
 use super::mapping::{is_sell_only, spec_from};
+use super::prices::Prices;
 use super::signer::RobinhoodSigner;
 use super::stream;
 use super::wire::{AccountDto, HoldingDto, PairDto, QuoteDto, decimal, time_ms};
@@ -64,6 +65,10 @@ pub struct RobinhoodConnection {
     timing: StreamTiming,
     /// The markets the account may only sell in, as last listed.
     pub(super) sell_only: Mutex<BTreeSet<String>>,
+    /// The markets the API may not trade, as last listed. Naming one among the prices wanted
+    /// would refuse the whole request.
+    not_tradable: Mutex<BTreeSet<String>>,
+    prices: Mutex<Prices>,
 }
 
 impl RobinhoodConnection {
@@ -117,6 +122,8 @@ impl RobinhoodConnection {
             clock: Arc::clone(&env.clock),
             timing: env.stream_timing,
             sell_only: Mutex::new(BTreeSet::new()),
+            not_tradable: Mutex::new(BTreeSet::new()),
+            prices: Mutex::new(Prices::default()),
         })
     }
 
@@ -190,7 +197,13 @@ impl RobinhoodConnection {
         let now = self.clock.now_ms();
         let pairs: Vec<PairDto> = rows_of(self.api.list(self.tier.pairs(), query)?);
         let mut sell_only = lock(&self.sell_only);
+        let mut not_tradable = lock(&self.not_tradable);
         for pair in &pairs {
+            if pair.is_api_tradable == Some(false) {
+                not_tradable.insert(pair.symbol.clone());
+            } else {
+                not_tradable.remove(&pair.symbol);
+            }
             if is_sell_only(&pair.status) {
                 sell_only.insert(pair.symbol.clone());
             } else {
@@ -200,6 +213,35 @@ impl RobinhoodConnection {
         Ok(pairs
             .iter()
             .filter_map(|pair| spec_from(pair, self.tier == Tier::Fee, now))
+            .collect())
+    }
+}
+
+impl RobinhoodConnection {
+    fn best_prices(&self, symbols: &[&str]) -> Result<BTreeMap<String, Quote>> {
+        let query: Vec<(&str, &str)> = symbols.iter().map(|s| ("symbol", *s)).collect();
+        let answer = self.api.read(self.tier.best_price(), &query)?;
+        let rows = answer
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| unreadable("a price"))?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| serde_json::from_value::<QuoteDto>(row.clone()).ok())
+            .map(|row| {
+                let quote = Quote {
+                    bid: decimal(&row.bid),
+                    ask: decimal(&row.ask),
+                    last: None,
+                    // Version 2 states no time with a price: it is the price as of this answer.
+                    time_ms: row
+                        .timestamp
+                        .as_deref()
+                        .and_then(time_ms)
+                        .unwrap_or_else(|| self.clock.now_ms()),
+                };
+                (row.symbol, quote)
+            })
             .collect())
     }
 }
@@ -231,27 +273,14 @@ impl Connection for RobinhoodConnection {
     }
 
     fn quote(&self, id: &ProductId) -> Result<Quote> {
-        let answer = self
-            .api
-            .read(self.tier.best_price(), &[("symbol", id.as_str())])?;
-        let row = answer
-            .get("results")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|row| serde_json::from_value::<QuoteDto>(row.clone()).ok())
-            .find(|row| row.symbol == id.as_str())
-            .ok_or_else(|| unreadable("a price"))?;
-        Ok(Quote {
-            bid: decimal(&row.bid),
-            ask: decimal(&row.ask),
-            last: None,
-            // Version 2 states no time with a price: it is the price as of this answer.
-            time_ms: row
-                .timestamp
-                .as_deref()
-                .and_then(time_ms)
-                .unwrap_or_else(|| self.clock.now_ms()),
+        if lock(&self.not_tradable).contains(id.as_str()) {
+            return Err(BrokerError::unsupported(
+                "Robinhood states no price for a market its API cannot trade.",
+            ));
+        }
+        // Held across the request, so markets asked about meanwhile wait and share it.
+        lock(&self.prices).get(id.as_str(), self.clock.now_ms(), |symbols| {
+            self.best_prices(symbols)
         })
     }
 

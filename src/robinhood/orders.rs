@@ -6,7 +6,7 @@
 
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::api::{self, Tier};
 use super::connection::{RobinhoodConnection, lock, rows_of, unreadable};
@@ -38,6 +38,8 @@ const MAX_PAGE: u32 = 100;
 /// The estimate Robinhood gives is the only preview there is.
 const ESTIMATE_NOTE: &str =
     "Robinhood has no order preview. These figures are an estimate from its current price.";
+const TAX_NOTE: &str = "Robinhood withholds tax from sales on this account, and refuses them \
+                        until your tax status is confirmed at robinhood.com/tax-certification.";
 const SPREAD_NOTE: &str = "The price includes Robinhood's spread.";
 
 fn problem(text: impl Into<String>) -> Problem {
@@ -116,6 +118,15 @@ impl RobinhoodConnection {
 
         let account = self.current_account()?;
         let mut problems = Vec::new();
+        // Robinhood's smallest order is stated in money on the fee-tier list, and the size a
+        // person types is in the asset.
+        if spec.quote_min > Decimal::ZERO && value < spec.quote_min {
+            problems.push(problem(format!(
+                "Robinhood takes orders of at least {} {}.",
+                spec.quote_min.normalize(),
+                spec.quote
+            )));
+        }
         if draft.side == Side::Buy && is_sell_only(&account.status) {
             problems.push(problem(
                 "This Robinhood account only accepts sales right now.",
@@ -149,6 +160,9 @@ impl RobinhoodConnection {
         let mut warnings = vec![ESTIMATE_NOTE.to_owned()];
         if self.tier == Tier::Spread {
             warnings.push(SPREAD_NOTE.to_owned());
+        }
+        if draft.side == Side::Sell && account.is_subject_to_tax_withholding == Some(true) {
+            warnings.push(TAX_NOTE.to_owned());
         }
         Ok(OrderPreview {
             order_total: Some(total),
@@ -271,26 +285,40 @@ impl RobinhoodConnection {
     pub(super) fn do_open_orders(&self) -> Result<Vec<LiveOrder>> {
         let recent = iso_time(self.clock.now_ms() - RECENT_MS);
         // Version 2's state filter cannot name a partly filled order; version 1's can, and its list
-        // is of every account, so each row says which.
-        let mut rows = self.orders_where(&[("state", "open")])?;
-        rows.extend(self.orders_where(&[("state", "pending")])?);
-        rows.extend(
-            rows_of::<OrderDto>(
-                self.api
-                    .list(api::ORDERS_V1, &[("state", "partially_filled")])?,
-            )
-            .into_iter()
-            .filter(|row| {
-                row.account_number
-                    .as_ref()
-                    .is_none_or(|account| *account == self.account)
-            }),
-        );
-        rows.extend(self.orders_where(&[("updated_at_start", &recent)])?);
+        // is of every account, so each row says which. Its rows state no fee, so one never replaces
+        // a row of version 2.
         let mut open = BTreeMap::new();
-        for order in rows.iter().filter_map(order_from) {
-            // The last read wins, so one that finished between two reads is not left open.
-            open.insert(order.id.as_str().to_owned(), order);
+        let mut keep = |order: LiveOrder| open.insert(order.id.as_str().to_owned(), order);
+        let mut listed = self.orders_where(&[("state", "open")])?;
+        listed.extend(self.orders_where(&[("state", "pending")])?);
+        let known: BTreeSet<String> = listed.iter().map(|row| row.id.clone()).collect();
+        listed.iter().filter_map(order_from).for_each(|order| {
+            keep(order);
+        });
+        let partial: Vec<OrderDto> = rows_of(
+            self.api
+                .list(api::ORDERS_V1, &[("state", "partially_filled")])?,
+        );
+        for row in partial {
+            if known.contains(&row.id) || !self.is_ours(row.account_number.as_deref()) {
+                continue;
+            }
+            // Version 1's row states no fee, so the order itself is asked of version 2.
+            if let Some(order) = self
+                .do_order(&OrderId::new(&row.id))
+                .ok()
+                .or_else(|| order_from(&row))
+            {
+                keep(order);
+            }
+        }
+        // The last read wins, so one that finished between two reads is not left open.
+        for order in self
+            .orders_where(&[("updated_at_start", &recent)])?
+            .iter()
+            .filter_map(order_from)
+        {
+            keep(order);
         }
         Ok(open
             .into_values()
@@ -396,37 +424,56 @@ impl RobinhoodConnection {
                 ("created_at_start", &start),
             ],
         )?;
-        let mut unsure = false;
-        for row in rows {
-            let listed = row.get("client_order_id").and_then(Value::as_str);
-            let ours = listed == Some(client_id.as_str());
-            if listed.is_some() && !ours {
-                continue;
-            }
-            let order = serde_json::from_value::<OrderDto>(row).ok();
-            match (ours, order) {
-                (true, order) => {
-                    return order
-                        .as_ref()
-                        .and_then(order_from)
-                        .map(Some)
-                        .ok_or_else(|| unreadable("an order"));
-                }
-                // Read whole, and it carries no client id: not one of ours.
-                (false, Some(_)) => {}
-                (false, None) => unsure = true,
-            }
+        if let Some(order) = find_in(rows, client_id)? {
+            return Ok(Some(order));
         }
-        if unsure {
-            return Err(unreadable("a list of orders"));
-        }
-        Ok(None)
+        // An order placed without fee tiers went through version 1, whose list is of every
+        // account: it is read too before an order is called missing.
+        let mut rows = self
+            .api
+            .list(api::ORDERS_V1, &[("created_at_start", &start)])?;
+        rows.retain(|row| self.is_ours(row.get("account_number").and_then(Value::as_str)));
+        find_in(rows, client_id)
     }
+
+    /// Whether a row of version 1's list, which names its account, is of this one.
+    fn is_ours(&self, account: Option<&str>) -> bool {
+        account.is_none_or(|account| account == self.account)
+    }
+}
+
+/// The order with `client_id` among `rows`, or `None` when every row was seen to be another.
+fn find_in(rows: Vec<Value>, client_id: &ClientOrderId) -> Result<Option<LiveOrder>> {
+    let mut unsure = false;
+    for row in rows {
+        let listed = row.get("client_order_id").and_then(Value::as_str);
+        let ours = listed == Some(client_id.as_str());
+        if listed.is_some() && !ours {
+            continue;
+        }
+        let order = serde_json::from_value::<OrderDto>(row).ok();
+        match (ours, order) {
+            (true, order) => {
+                return order
+                    .as_ref()
+                    .and_then(order_from)
+                    .map(Some)
+                    .ok_or_else(|| unreadable("an order"));
+            }
+            // Read whole, and it carries no client id: not one of ours.
+            (false, Some(_)) => {}
+            (false, None) => unsure = true,
+        }
+    }
+    if unsure {
+        return Err(unreadable("a list of orders"));
+    }
+    Ok(None)
 }
 
 /// The executions of one order. Robinhood gives them no id, so one is made from what an execution
 /// says, which stays the same however often it is read. The order's fee is shared among them by
-/// size.
+/// what each was worth, as a fee rate would have it.
 fn fills_of(order: &OrderDto) -> Vec<LiveFill> {
     let side = match order.side.as_str() {
         "buy" => Side::Buy,
@@ -447,7 +494,10 @@ fn fills_of(order: &OrderDto) -> Vec<LiveFill> {
             ))
         })
         .collect();
-    let filled: Decimal = executions.iter().map(|(_, size, ..)| *size).sum();
+    let filled: Decimal = executions
+        .iter()
+        .map(|(price, size, ..)| price * size)
+        .sum();
     let fee = decimal(&order.fee_charged).unwrap_or(Decimal::ZERO);
     let mut seen: HashMap<String, u32> = HashMap::new();
     executions
@@ -464,7 +514,7 @@ fn fills_of(order: &OrderDto) -> Vec<LiveFill> {
                 price,
                 size,
                 fee: if filled > Decimal::ZERO {
-                    (fee * size / filled)
+                    (fee * price * size / filled)
                         .round_dp_with_strategy(8, RoundingStrategy::MidpointNearestEven)
                         .normalize()
                 } else {

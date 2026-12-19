@@ -536,3 +536,121 @@ fn a_buy_has_to_cover_its_fee() {
     assert_eq!(preview.order_total, Some(d("10034.58")));
     assert!(!preview.is_acceptable(), "{:?}", preview.problems);
 }
+
+#[test]
+fn a_preview_refuses_less_than_the_smallest_order_in_money() {
+    let exchange = FakeRobinhood::start(true);
+    let preview = connect(&exchange)
+        .preview(&market(Side::Buy, "0.00001"))
+        .expect("a preview");
+    assert!(
+        preview
+            .problems
+            .iter()
+            .any(|p| p.text.contains("at least 1 USD")),
+        "{:?}",
+        preview.problems
+    );
+    // Without fee tiers the smallest order is a size, which the ticket's rules hold.
+    let exchange = FakeRobinhood::start(false);
+    let preview = connect(&exchange)
+        .preview(&market(Side::Buy, "0.00001"))
+        .expect("a preview");
+    assert!(preview.problems.is_empty(), "{:?}", preview.problems);
+}
+
+#[test]
+fn an_orders_fee_is_shared_by_what_each_execution_was_worth() {
+    let exchange = FakeRobinhood::start(true);
+    let connection = connect(&exchange);
+    let placed = connection
+        .place(&limit(Side::Buy, "2", "300"), &ClientOrderId::new("c-1"))
+        .expect("placed");
+    exchange.with_state(|s| {
+        let order = &mut s.orders[0];
+        for (price, time) in [
+            ("100", "2026-12-19T10:00:00Z"),
+            ("300", "2026-12-19T10:01:00Z"),
+        ] {
+            order
+                .executions
+                .push(json!({"effective_price": price, "quantity": "1", "timestamp": time}));
+        }
+        order.filled = d("2");
+        order.state = "filled".to_owned();
+    });
+    let order = connection.order(&placed.order_id).expect("the order");
+    let fills = connection
+        .fills(&FillFilter::default(), None)
+        .expect("fills");
+    let mut fees: Vec<_> = fills.items.iter().map(|f| (f.price, f.fee)).collect();
+    fees.sort();
+    assert_eq!(fees[1].1, fees[0].1 * d("3"));
+    assert_eq!(fees[0].1 + fees[1].1, order.fees);
+}
+
+#[test]
+fn an_old_partly_filled_order_keeps_its_fee() {
+    let exchange = FakeRobinhood::start(true);
+    let connection = connect(&exchange);
+    let placed = connection
+        .place(
+            &limit(Side::Buy, "0.001", "50000"),
+            &ClientOrderId::new("c-1"),
+        )
+        .expect("placed");
+    exchange.set_order(placed.order_id.as_str(), "OPEN", "0.0004");
+    exchange.with_state(|s| {
+        s.orders[0].created_ms -= 30 * 86_400_000;
+        s.orders[0].updated_ms -= 8 * 86_400_000;
+    });
+    let open = connection.open_orders().expect("open");
+    assert_eq!(open[0].fees, d("0.17"));
+}
+
+#[test]
+fn an_order_only_version_1_lists_is_found() {
+    for fee_tiers in [true, false] {
+        let exchange = FakeRobinhood::start(fee_tiers);
+        let connection = connect(&exchange);
+        let client = ClientOrderId::new("c-1");
+        connection
+            .place(&limit(Side::Buy, "0.001", "50000"), &client)
+            .expect("placed");
+        exchange.with_state(|s| s.hidden_from_v2 = true);
+        let found = connection.find_by_client_id(&client, 0).expect("a lookup");
+        assert!(found.is_some(), "fee tiers: {fee_tiers}");
+    }
+}
+
+#[test]
+fn a_sale_from_an_account_with_tax_withheld_is_warned_about() {
+    let exchange = FakeRobinhood::start(true);
+    exchange.with_state(|s| s.tax_withholding = true);
+    let connection = connect(&exchange);
+    let warned = |side| {
+        connection
+            .preview(&market(side, "0.001"))
+            .expect("a preview")
+            .warnings
+            .iter()
+            .any(|w| w.contains("tax"))
+    };
+    assert!(warned(Side::Sell));
+    assert!(!warned(Side::Buy));
+}
+
+#[test]
+fn prices_read_one_after_the_other_share_a_request() {
+    let exchange = FakeRobinhood::start(true);
+    let connection = connect(&exchange);
+    for _ in 0..3 {
+        connection.quote(&ProductId::new(MARKET)).expect("a price");
+    }
+    let asked = exchange
+        .requests()
+        .iter()
+        .filter(|r| r.path().ends_with("/best_bid_ask/"))
+        .count();
+    assert_eq!(asked, 1);
+}

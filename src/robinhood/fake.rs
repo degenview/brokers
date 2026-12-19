@@ -63,6 +63,10 @@ pub struct State {
     pub refused_signatures: usize,
     /// The account may only sell.
     pub account_sell_only: bool,
+    /// Version 2's lists leave the orders out, as if only version 1 knew them.
+    pub hidden_from_v2: bool,
+    /// Backup withholding applies to the account.
+    pub tax_withholding: bool,
     /// The key may not place orders with fee tiers.
     pub forbid_fee_tier_orders: bool,
     /// Orders per page of a list; 0 for all at once.
@@ -287,6 +291,7 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
             "account_number": ACCOUNT, "status": standing, "buying_power": "10000.00",
             "buying_power_currency": "USD", "account_type": "individual",
             "is_api_tradable": true, "fee_tier_status": status,
+            "is_subject_to_tax_withholding": state.tax_withholding,
         })]);
     }
     if get && path == "/api/v2/crypto/trading/holdings/" {
@@ -442,12 +447,20 @@ fn list(state: &mut State, request: &RecordedRequest) -> Reply {
     let rows = state
         .orders
         .iter()
+        .filter(|_| !(version_2 && state.hidden_from_v2))
         .filter(|o| param(request, "state").is_none_or(|wanted| o.state == wanted))
         .filter(|_| param(request, "symbol").is_none_or(|wanted| wanted == MARKET))
         .filter(|o| after("created_at_start", o.created_ms))
         .filter(|o| after("updated_at_start", o.updated_ms))
         .rev()
-        .map(|o| order_json(state, o));
+        .map(|o| {
+            let mut row = order_json(state, o);
+            // Version 1 states no fee.
+            if let (false, Some(row)) = (version_2, row.as_object_mut()) {
+                row.remove("fee_charged");
+            }
+            row
+        });
     let odd = state
         .odd_rows
         .iter()

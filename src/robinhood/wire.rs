@@ -32,6 +32,8 @@ pub struct AccountDto {
     pub is_api_tradable: Option<bool>,
     #[serde(default)]
     pub fee_tier_status: Value,
+    /// Backup withholding: Robinhood refuses sales until the tax status is confirmed.
+    pub is_subject_to_tax_withholding: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

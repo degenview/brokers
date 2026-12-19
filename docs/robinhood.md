@@ -42,15 +42,26 @@ for both, as the documentation says all reads are, except the partly filled orde
 | Account stream | The orders changed since the last look are read every 5 seconds (12 of the 100 requests a minute allowed). Each change is reported once. |
 | Order preview | Worked out from `estimated_price`, and labelled an estimate. Checks: funds, holdings, sell-only, what the API cannot express. |
 | Editing an order | Refused (`native_edit = false`); no cancel-and-replace. |
-| A list of fills | The executions inside each order. They have no id, so one is made from the order, time, size and price; `fee_charged` is shared among them by size. |
+| A list of fills | The executions inside each order. They have no id, so one is made from the order, time, size and price; `fee_charged` is shared among them by what each was worth. |
 | Buying power held by open orders | Only what can be spent is reported for US dollars (`held` is 0). |
 | Key permissions | Not stated. A key without the trading permission is refused when it places an order. Placing with fee tiers and without are separate actions, so the connect form asks which one the key has. |
 
 Order types: market (size in the asset), limit and stop-limit, `gtc` or `gfd`. Version 1's limit
 order has no time in force, so without fee tiers a limit order is good til cancelled only. An
-account listed as `sell_only` previews a buy as a problem. A buy stop triggers
+account listed as `sell_only` previews a buy as a problem, as does an order worth less than the
+market's `min_order_amount`. A sale from an account under backup withholding
+(`is_subject_to_tax_withholding`) previews with a warning, because Robinhood refuses such sales
+with HTTP 422 until the tax status is confirmed. A buy stop triggers
 rising and a sell stop falling; the other direction cannot be expressed and is refused. No
 post-only, no market orders sized in dollars.
+
+## Prices and the request allowance
+
+`best_bid_ask` takes many markets. One request names every market asked about in the last 6 seconds
+and serves them for 1.5 seconds, so prices cost at most 40 requests a minute however many charts
+show them; a failed request serves the same way. A market the API may not trade
+(`is_api_tradable: false`) is never named, since it would refuse the whole request. With the order
+poll's 12 a minute this leaves about half of the 100 for reconciling and what a person does.
 
 ## Orders are sent once
 
@@ -78,7 +89,8 @@ the specification has what is sent and read here.
 * `/orders/{id}/` is in the documentation's script, not in the specification's list of paths.
 * `limit` is sent to version 2's order list, which the specification does not name it for.
 * `pyhood` reports that Robinhood can answer HTTP 401 instead of 429 when throttling. A 401 ends
-  the session here, as a disabled key would. The steady reads are far below the allowance.
+  the session here, as a disabled key would. The steady reads stay below the allowance (above).
+* The official script sends the `:` of a time filter as it is; here it is sent as `%3A`.
 
 ## Inferred (untested)
 
@@ -87,7 +99,8 @@ the specification has what is sent and read here.
   open orders are those version 2 lists as `open` and `pending`, those version 1 lists as
   `partially_filled` (whatever their age), and any working one changed in the last 7 days.
 * Version 1's order list holds orders placed through either version, and a key that may read
-  orders may read both lists.
+  orders may read both lists. Its rows state no fee, so a partly filled order found only there is
+  asked of version 2 by id.
 * A version 1 market's smallest order is `min_order_size`; a version 2 market's is the dollar
   `min_order_amount` and one size step.
 * A version 2 price carries no time and is taken as of the answer.
@@ -101,8 +114,8 @@ the specification has what is sent and read here.
 * `updated_at_start` and `created_at_start` take ISO 8601 times.
 * A list of orders says nothing about when each filled, so fills read every page of the orders
   changed in the window (up to 20 pages of 100, then a cursor).
-* An order is called missing only when every row of the list was seen to be another order; a row
-  that cannot be read and names no client id fails the lookup, and the record stays.
+* An order is called missing only when every row of both versions' lists was seen to be another
+  order; a row that cannot be read and names no client id fails the lookup, and the record stays.
 
 ## What could not be tested live
 

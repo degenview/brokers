@@ -26,6 +26,7 @@ pub mod fake;
 mod leak_tests;
 mod mapping;
 mod orders;
+mod prices;
 pub mod signer;
 mod stream;
 mod wire;
