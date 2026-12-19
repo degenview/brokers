@@ -53,6 +53,7 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
     real_money: true,
     // Verified against recorded traffic and the public endpoints, not yet against a real key.
     experimental: true,
+    us_only: false,
     // Kraken's call counter is per API key: 15 (Starter) or 20 (Intermediate, Pro), 1 per call
     // and 2 for trade history, draining 0.33 to 1 a second. A gap of one second keeps a burst of a
     // sync (about five calls, one of them costing two) well below that maximum. Sustained use at

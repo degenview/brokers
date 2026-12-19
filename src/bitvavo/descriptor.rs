@@ -56,5 +56,6 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
     // Built from the published specification and checked against the service only without a key
     // (markets, time, prices, and how it refuses a request that is not signed correctly).
     experimental: true,
+    us_only: false,
     min_request_gap_ms: REQUEST_GAP_MS,
 };

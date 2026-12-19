@@ -216,6 +216,11 @@ fn an_order_is_placed_read_cancelled_and_its_fills_listed() {
 }
 
 #[test]
+fn robinhood_is_marked_as_for_us_customers_only() {
+    assert!(Robinhood.descriptor().us_only);
+}
+
+#[test]
 fn a_day_limit_order_is_offered_with_fee_tiers_only() {
     for fee_tiers in [true, false] {
         let exchange = FakeRobinhood::start(fee_tiers);

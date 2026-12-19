@@ -1,7 +1,7 @@
 # Robinhood adapter (crypto, US dollar markets)
 
 Trading **crypto** on **Robinhood** over its official Crypto Trading API
-(`https://trading.robinhood.com`, US accounts). Robinhood has no public API for stocks or options,
+(`https://trading.robinhood.com`). **US customers only**, which the descriptor says (`us_only`). Robinhood has no public API for stocks or options,
 and this adapter does not use the private endpoints of its apps. Not offered: transfers,
 deposits, withdrawals, and stop-market orders (`stop_loss`: they are shown and cancelled, not
 placed). Sources: Robinhood's documentation and the OpenAPI description inside it
