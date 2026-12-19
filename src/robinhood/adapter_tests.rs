@@ -14,7 +14,7 @@ use crate::model::orders::{CancelOutcome, FillFilter, HistoryFilter};
 use crate::model::test_support::d;
 use crate::model::types::{
     ClientOrderId, OrderDraft, OrderId, OrderKind, OrderSize, OrderStatus, ProductId, Side,
-    TimeInForce,
+    TifKind, TimeInForce,
 };
 
 fn connect(exchange: &FakeRobinhood) -> Box<dyn Connection> {
@@ -213,6 +213,45 @@ fn an_order_is_placed_read_cancelled_and_its_fills_listed() {
         assert_eq!(history.items[0].status, OrderStatus::Cancelled);
         assert_eq!(exchange.with_state(|s| s.refused_signatures), 0);
     }
+}
+
+#[test]
+fn a_day_limit_order_is_offered_with_fee_tiers_only() {
+    for fee_tiers in [true, false] {
+        let exchange = FakeRobinhood::start(fee_tiers);
+        let connection = connect(&exchange);
+        let spec = connection
+            .product(&ProductId::new(MARKET))
+            .expect("a market");
+        let capabilities = connection.capabilities(&spec);
+        assert_eq!(capabilities.tif.contains(&TifKind::Day), fee_tiers);
+        assert!(capabilities.stop_limit_tif.contains(&TifKind::Day));
+        // Good til cancelled is taken either way.
+        connection
+            .place(
+                &limit(Side::Buy, "0.001", "50000"),
+                &ClientOrderId::new("c-1"),
+            )
+            .expect("placed");
+    }
+}
+
+#[test]
+fn a_buy_on_an_account_that_only_sells_is_a_problem() {
+    let exchange = FakeRobinhood::start(true);
+    let connection = connect(&exchange);
+    exchange.with_state(|s| s.account_sell_only = true);
+    let problems = |side| {
+        connection
+            .preview(&limit(side, "0.001", "50000"))
+            .expect("preview")
+            .problems
+    };
+    assert_eq!(
+        problems(Side::Buy)[0].text,
+        "This Robinhood account only accepts sales right now."
+    );
+    assert!(problems(Side::Sell).is_empty());
 }
 
 #[test]

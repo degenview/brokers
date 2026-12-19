@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::api::{self, Tier};
 use super::connection::{RobinhoodConnection, lock, rows_of, unreadable};
-use super::mapping::{order_body, order_from};
+use super::mapping::{is_sell_only, order_body, order_from};
 use super::wire::{OrderDto, QuoteDto, decimal, iso_time, time_ms};
 use crate::adapter::Connection;
 use crate::error::{BrokerError, ErrorKind, Result};
@@ -63,7 +63,8 @@ fn path_safe(id: &OrderId) -> Result<&str> {
 impl RobinhoodConnection {
     pub(super) fn do_preview(&self, draft: &OrderDraft) -> Result<OrderPreview> {
         // What cannot be written for Robinhood cannot be placed: say so before asking anything.
-        if let Err(error) = order_body(draft, &ClientOrderId::new("preview")) {
+        let fee_tiers = self.tier == Tier::Fee;
+        if let Err(error) = order_body(draft, &ClientOrderId::new("preview"), fee_tiers) {
             return Ok(OrderPreview {
                 problems: vec![problem(error.user_text)],
                 ..OrderPreview::default()
@@ -113,11 +114,17 @@ impl RobinhoodConnection {
                 .unwrap_or_else(|| value - fee.unwrap_or(Decimal::ZERO)),
         };
 
+        let account = self.current_account()?;
         let mut problems = Vec::new();
+        if draft.side == Side::Buy && is_sell_only(&account.status) {
+            problems.push(problem(
+                "This Robinhood account only accepts sales right now.",
+            ));
+        }
         if draft.side == Side::Buy && lock(&self.sell_only).contains(draft.product.as_str()) {
             problems.push(problem("This market only accepts sales right now."));
         }
-        let balances = self.balances()?;
+        let balances = self.balances_of(&account)?;
         let short = match draft.side {
             // A buy has to cover the fee as well.
             Side::Buy => {
@@ -164,7 +171,7 @@ impl RobinhoodConnection {
         draft: &OrderDraft,
         client_id: &ClientOrderId,
     ) -> Result<PlacedOrder> {
-        let body = order_body(draft, client_id)?;
+        let body = order_body(draft, client_id, self.tier == Tier::Fee)?;
         let answer = self
             .api
             .place(&self.tier.place(&self.account), &body)

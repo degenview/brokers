@@ -46,7 +46,9 @@ for both, as the documentation says all reads are, except the partly filled orde
 | Buying power held by open orders | Only what can be spent is reported for US dollars (`held` is 0). |
 | Key permissions | Not stated. A key without the trading permission is refused when it places an order. Placing with fee tiers and without are separate actions, so the connect form asks which one the key has. |
 
-Order types: market (size in the asset), limit and stop-limit, `gtc` or `gfd`. A buy stop triggers
+Order types: market (size in the asset), limit and stop-limit, `gtc` or `gfd`. Version 1's limit
+order has no time in force, so without fee tiers a limit order is good til cancelled only. An
+account listed as `sell_only` previews a buy as a problem. A buy stop triggers
 rising and a sell stop falling; the other direction cannot be expressed and is refused. No
 post-only, no market orders sized in dollars.
 
@@ -65,6 +67,19 @@ with the order, and neither body is read. The order's own state says when it is 
 * Keyless calls against the live service (2026-12-18): without the three headers a request is
   answered HTTP 400 with plain text naming them; with an unknown API key HTTP 401 with plain text.
 
+## Compared with other clients
+
+Read 2026-12-19: `jamestford/pyhood`, `LuxAlgo/broker-sdk`, `nirholas/robinhood-toolkit`,
+`garagesteve1155/PowerTrader_AI` and the script inside Robinhood's documentation. Signing, headers,
+paths, the order body and the response field names used here agree with them and with the
+specification. Where `pyhood` differs (holding field names, an estimate `side` of `buy`/`sell`),
+the specification has what is sent and read here.
+
+* `/orders/{id}/` is in the documentation's script, not in the specification's list of paths.
+* `limit` is sent to version 2's order list, which the specification does not name it for.
+* `pyhood` reports that Robinhood can answer HTTP 401 instead of 429 when throttling. A 401 ends
+  the session here, as a disabled key would. The steady reads are far below the allowance.
+
 ## Inferred (untested)
 
 * The account to trade is the first that is not `deactivated` and not `is_api_tradable: false`.
@@ -76,6 +91,7 @@ with the order, and neither body is read. The order's own state says when it is 
 * A version 1 market's smallest order is `min_order_size`; a version 2 market's is the dollar
   `min_order_amount` and one size step.
 * A version 2 price carries no time and is taken as of the answer.
+* A version 1 limit order stays until it is cancelled.
 * A market order's fee and total are the estimate's `est_fee` and `est_total_cost` (a sale's,
   `est_total_credit`). A limit order's are `fee_ratio` times its value at the limit price.
 * A buy stop triggers when the price rises to it and a sell stop when it falls to it.

@@ -143,7 +143,7 @@ impl RobinhoodConnection {
     }
 
     /// The session's account as it is now. Never another one, however the list is ordered.
-    fn current_account(&self) -> Result<AccountDto> {
+    pub(super) fn current_account(&self) -> Result<AccountDto> {
         rows_of::<AccountDto>(self.api.list(api::ACCOUNTS, &[])?)
             .into_iter()
             .find(|a| a.account_number == self.account)
@@ -153,6 +153,37 @@ impl RobinhoodConnection {
                     "Robinhood no longer lists this crypto account.",
                 )
             })
+    }
+
+    /// The buying power `account` states, and what it holds of each asset.
+    pub(super) fn balances_of(&self, account: &AccountDto) -> Result<Vec<Balance>> {
+        let id = AccountId::new(&account.account_number);
+        let holdings: Vec<HoldingDto> = rows_of(
+            self.api
+                .list(api::HOLDINGS, &[("account_number", &self.account)])?,
+        );
+        let mut balances = Vec::new();
+        // Robinhood states what can be spent, not what open orders hold back.
+        if let Some(available) = decimal(&account.buying_power) {
+            balances.push(Balance {
+                account: id.clone(),
+                asset: account.buying_power_currency.to_ascii_uppercase(),
+                available,
+                held: Decimal::ZERO,
+            });
+        }
+        for holding in holdings {
+            let total = decimal(&holding.total_quantity).unwrap_or(Decimal::ZERO);
+            let available =
+                decimal(&holding.quantity_available_for_trading).unwrap_or(Decimal::ZERO);
+            balances.push(Balance {
+                account: id.clone(),
+                asset: holding.asset_code.to_ascii_uppercase(),
+                available,
+                held: (total - available).max(Decimal::ZERO),
+            });
+        }
+        Ok(balances)
     }
 
     fn pairs(&self, query: &[(&str, &str)]) -> Result<Vec<ProductSpec>> {
@@ -183,34 +214,7 @@ impl Connection for RobinhoodConnection {
     }
 
     fn balances(&self) -> Result<Vec<Balance>> {
-        let account = self.current_account()?;
-        let id = AccountId::new(&account.account_number);
-        let holdings: Vec<HoldingDto> = rows_of(
-            self.api
-                .list(api::HOLDINGS, &[("account_number", &self.account)])?,
-        );
-        let mut balances = Vec::new();
-        // Robinhood states what can be spent, not what open orders hold back.
-        if let Some(available) = decimal(&account.buying_power) {
-            balances.push(Balance {
-                account: id.clone(),
-                asset: account.buying_power_currency.to_ascii_uppercase(),
-                available,
-                held: Decimal::ZERO,
-            });
-        }
-        for holding in holdings {
-            let total = decimal(&holding.total_quantity).unwrap_or(Decimal::ZERO);
-            let available =
-                decimal(&holding.quantity_available_for_trading).unwrap_or(Decimal::ZERO);
-            balances.push(Balance {
-                account: id.clone(),
-                asset: holding.asset_code.to_ascii_uppercase(),
-                available,
-                held: (total - available).max(Decimal::ZERO),
-            });
-        }
-        Ok(balances)
+        self.balances_of(&self.current_account()?)
     }
 
     fn products(&self) -> Result<Vec<ProductSpec>> {
@@ -255,12 +259,16 @@ impl Connection for RobinhoodConnection {
         if let Some(reason) = spec.restrictions.blocked_reason() {
             return Capabilities::blocked(reason);
         }
-        let tif = vec![TifKind::GoodTilCancelled, TifKind::Day];
+        let day_or_cancelled = vec![TifKind::GoodTilCancelled, TifKind::Day];
         Capabilities {
             tradable: Tradability::Yes,
             order_types: vec![OrderType::Market, OrderType::Limit, OrderType::StopLimit],
-            tif: tif.clone(),
-            stop_limit_tif: tif,
+            // Version 1 gives a limit order no time in force.
+            tif: match self.tier {
+                Tier::Fee => day_or_cancelled.clone(),
+                Tier::Spread => vec![TifKind::GoodTilCancelled],
+            },
+            stop_limit_tif: day_or_cancelled,
             post_only: false,
             quote_sized_market: false,
             native_edit: false,

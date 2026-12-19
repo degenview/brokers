@@ -61,6 +61,8 @@ pub struct State {
     pub orders: Vec<FakeOrder>,
     pub place_requests: usize,
     pub refused_signatures: usize,
+    /// The account may only sell.
+    pub account_sell_only: bool,
     /// The key may not place orders with fee tiers.
     pub forbid_fee_tier_orders: bool,
     /// Orders per page of a list; 0 for all at once.
@@ -276,8 +278,13 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
         } else {
             Value::Null
         };
+        let standing = if state.account_sell_only {
+            "sell_only"
+        } else {
+            "active"
+        };
         return page(vec![json!({
-            "account_number": ACCOUNT, "status": "active", "buying_power": "10000.00",
+            "account_number": ACCOUNT, "status": standing, "buying_power": "10000.00",
             "buying_power_currency": "USD", "account_type": "individual",
             "is_api_tradable": true, "fee_tier_status": status,
         })]);
@@ -385,6 +392,10 @@ fn create(state: &mut State, request: &RecordedRequest, fee_path: bool) -> Reply
     }
     let text = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
     let kind = text("type");
+    // Version 1's limit order has no time in force, and the specification names no other field.
+    if !fee_path && kind == "limit" && !body["limit_order_config"]["time_in_force"].is_null() {
+        return error(400, "limit_order_config.time_in_force: Unexpected field.");
+    }
     let now = SystemClock.now_ms();
     let order = FakeOrder {
         id: format!("00000000-0000-4000-8000-{:012}", state.orders.len() + 1),

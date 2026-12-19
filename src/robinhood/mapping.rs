@@ -168,8 +168,10 @@ fn tif_word(tif: TimeInForce) -> Result<&'static str> {
     }
 }
 
-/// The body that places `draft`. Amounts are written as strings, exactly.
-pub fn order_body(draft: &OrderDraft, client_id: &ClientOrderId) -> Result<Value> {
+/// The body that places `draft`. Amounts are written as strings, exactly. `fee_tiers` says which
+/// version's body this is: version 1 gives a limit order no time in force, so one there stays
+/// until it is cancelled.
+pub fn order_body(draft: &OrderDraft, client_id: &ClientOrderId, fee_tiers: bool) -> Result<Value> {
     let amount = |value: Decimal| Value::String(value.normalize().to_string());
     let mut config = Map::new();
     let kind = match &draft.kind {
@@ -199,7 +201,13 @@ pub fn order_body(draft: &OrderDraft, client_id: &ClientOrderId) -> Result<Value
             }
             config.insert("asset_quantity".into(), amount(*base_size));
             config.insert("limit_price".into(), amount(*price));
-            config.insert("time_in_force".into(), tif_word(*tif)?.into());
+            if fee_tiers {
+                config.insert("time_in_force".into(), tif_word(*tif)?.into());
+            } else if *tif != TimeInForce::GoodTilCancelled {
+                return Err(BrokerError::unsupported(
+                    "Without fee tiers, a Robinhood limit order stays until it is cancelled.",
+                ));
+            }
             "limit"
         }
         OrderKind::StopLimit {
@@ -261,6 +269,7 @@ mod tests {
                 },
             ),
             &ClientOrderId::new("c-1"),
+            true,
         )
         .expect("a body");
         assert_eq!(
@@ -272,6 +281,29 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn a_limit_order_without_fee_tiers_has_no_time_in_force() {
+        let limit = |tif| {
+            draft(
+                Side::Buy,
+                OrderKind::Limit {
+                    base_size: d("1"),
+                    price: d("2"),
+                    tif,
+                    post_only: false,
+                },
+            )
+        };
+        let id = ClientOrderId::new("c-1");
+        let body = order_body(&limit(TimeInForce::GoodTilCancelled), &id, false).expect("a body");
+        assert_eq!(
+            body["limit_order_config"],
+            json!({"asset_quantity": "1", "limit_price": "2"})
+        );
+        // It would rest past the day it was meant for.
+        assert!(order_body(&limit(TimeInForce::Day), &id, false).is_err());
     }
 
     #[test]
@@ -304,7 +336,7 @@ mod tests {
         ];
         for kind in refused {
             assert!(
-                order_body(&draft(Side::Sell, kind.clone()), &id).is_err(),
+                order_body(&draft(Side::Sell, kind.clone()), &id, true).is_err(),
                 "{kind:?}"
             );
         }
