@@ -3,7 +3,7 @@ name = "degenview-brokers"
 version = "0.9.0"
 edition = "2024"
 rust-version = "1.95"
-description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca (US stocks and ETFs) and Bitvavo spot."
+description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca (US stocks and ETFs), Bitvavo spot and Robinhood crypto."
 license = "GPL-3.0-only"
 repository = "https://github.com/degenview/brokers"
 readme = "README.md"
@@ -13,7 +13,7 @@ categories = ["api-bindings", "finance"]
 include = ["/src", "/docs", "/README.md", "/LICENSE", "/Cargo.toml"]
 
 [features]
-default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo"]
+default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo", "robinhood"]
 # The Coinbase Advanced Trade adapter (spot).
 coinbase = []
 # The Binance spot adapter (api.binance.com, HMAC keys).
@@ -26,6 +26,8 @@ okx = []
 alpaca = []
 # The Bitvavo adapter (api.bitvavo.com, API key and secret; EUR and USDC spot markets).
 bitvavo = []
+# The Robinhood crypto adapter (trading.robinhood.com, Ed25519 keys).
+robinhood = []
 # A loopback mock exchange and the shared conformance scenarios, for this crate's tests and for
 # the application's. Never enable it in a shipped build.
 testing = []

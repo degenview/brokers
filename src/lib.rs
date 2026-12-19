@@ -13,6 +13,8 @@
 //! * `alpaca` (feature `alpaca`): Alpaca US stocks and ETFs (live and paper), over its Trading API.
 //! * `bitvavo` (feature `bitvavo`): Bitvavo spot (EUR and USDC markets), over its v2 REST API and
 //!   account WebSocket.
+//! * `robinhood` (feature `robinhood`): Robinhood crypto (US dollar markets), over its Crypto
+//!   Trading API; its account is polled, as it has no stream.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -43,6 +45,8 @@ pub mod coinbase;
 pub mod kraken;
 #[cfg(feature = "okx")]
 pub mod okx;
+#[cfg(feature = "robinhood")]
+pub mod robinhood;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -83,6 +87,7 @@ mod guard_tests {
                             || name == "okx"
                             || name == "alpaca"
                             || name == "bitvavo"
+                            || name == "robinhood"
                     })
                 {
                     continue;
@@ -113,7 +118,15 @@ mod guard_tests {
                 continue;
             }
             let lower = text.to_lowercase();
-            for name in ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo"] {
+            for name in [
+                "coinbase",
+                "binance",
+                "kraken",
+                "okx",
+                "alpaca",
+                "bitvavo",
+                "robinhood",
+            ] {
                 assert!(
                     !lower.contains(name),
                     "{path} names `{name}`; broker-specific code belongs in that broker's module"

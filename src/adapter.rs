@@ -100,6 +100,9 @@ pub struct Descriptor {
     /// Whether this adapter is new and has not yet been checked against the exchange with a real
     /// key, so the interface can say so next to its name. `false` once it has been.
     pub experimental: bool,
+    /// Whether the broker offers this API to customers in the United States only, so the
+    /// interface can say so before anyone makes a key.
+    pub us_only: bool,
     /// The smallest gap between two requests to this broker's private endpoints.
     pub min_request_gap_ms: u64,
 }
@@ -470,6 +473,7 @@ mod tests {
             account_model: AccountModel::Flat,
             real_money: true,
             experimental: false,
+            us_only: false,
             min_request_gap_ms: 100,
         }
     }
