@@ -12,7 +12,6 @@ pub mod jwt;
 mod mapping;
 mod orders;
 mod stream;
-mod time;
 mod wire;
 
 use crate::adapter::{Broker, Connection, Descriptor, Env, MarketRef, ProductResolution};

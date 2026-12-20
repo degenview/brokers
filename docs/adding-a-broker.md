@@ -25,6 +25,8 @@ change: it draws from the broker's `Descriptor` and the neutral model.
    product's rules and the credential's permissions, and honest about what is *not* possible),
    `preview`, `place`, `cancel`, `preview_edit`, `amend`, `order`, `open_orders`, `order_history`,
    `fills`, `find_by_client_id`, `fee_summary`, `open_stream`.
+   * A broker that keeps no id of yours answers `find_by_client_id` with `Unsupported` and
+     overrides `find_pending`, which gets the whole recorded order (`docs/bitpanda.md`).
    * `place` is sent once. Any failure that leaves the outcome unknown (transport error, a 5xx, an
      unreadable 2xx) is `ErrorKind::OutcomeUnknown`.
    * `amend` changes the order in place, or reports an atomic replace. It never cancels and places.

@@ -260,7 +260,7 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
         ),
         ("GET", "/best_bid_ask") => {
             let time = if state.quote_time.is_empty() {
-                super::time::format_rfc3339_ms(crate::adapter::Clock::now_ms(
+                crate::time::format_rfc3339_ms(crate::adapter::Clock::now_ms(
                     &crate::adapter::SystemClock,
                 ))
             } else {

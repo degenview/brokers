@@ -6,7 +6,6 @@ use std::sync::Arc;
 use super::descriptor::{DESCRIPTOR, FIELD_NAME, FIELD_PRIVATE_KEY, ID, SANDBOX_ID};
 use super::jwt::JwtSigner;
 use super::stream::{self, USER_HOST};
-use super::time::parse_rfc3339_ms;
 use super::wire::{
     AccountsPage, BestBidAsk, KeyPermissions, ProductDto, ProductsPage, parse_decimal,
 };
@@ -29,6 +28,7 @@ use crate::model::types::{
 use crate::net::Network;
 use crate::scrub::Scrubber;
 use crate::secret::Credentials;
+use crate::time::parse_rfc3339_ms;
 
 /// Products are read in pages of this many.
 const PRODUCT_PAGE: usize = 1000;

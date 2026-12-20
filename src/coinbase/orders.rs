@@ -9,7 +9,6 @@ use super::mapping::{
     self, WORKING_STATUSES, create_body, edit_failure, failure_text, fill_from, order_body,
     order_from,
 };
-use super::time::format_rfc3339_ms;
 use super::wire::{
     CancelResponse, CreateOrderResponse, EditPreviewResponse, EditResponse, FillsPage,
     OrderEnvelope, OrdersPage, PreviewResponse, TransactionSummary, parse_decimal,
@@ -22,6 +21,7 @@ use crate::model::orders::{
 use crate::model::types::{
     ClientOrderId, LiveFill, LiveOrder, OrderDraft, OrderId, OrderStatus, OrderType,
 };
+use crate::time::format_rfc3339_ms;
 
 /// The documented maximum orders in one cancel request.
 const CANCEL_BATCH: usize = 100;
