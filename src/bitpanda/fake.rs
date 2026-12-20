@@ -18,6 +18,8 @@ use crate::time::{format_rfc3339_ms, parse_rfc3339_ms};
 
 pub const API_KEY: &str = "bp-fusion-test-key-0000000000000000";
 pub const MARKET: &str = "BTC-EUR";
+/// Quoted in a coin, listed only when asked for by name.
+pub const COIN_MARKET: &str = "ETH-BTC";
 pub const BID: &str = "49990.00";
 pub const ASK: &str = "50000.00";
 const FEE_RATE: &str = "0.0025";
@@ -227,6 +229,13 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
             "tickSize": "0.01", "sizeIncrement": "0.000001", "amountIncrement": "0.01",
             "minOrderAmount": "1.00", "maxOrderSize": "20", "maxOrderAmount": null,
         });
+        if param(request, "pair") == Some(COIN_MARKET) {
+            return ok(&json!([{
+                "pair": COIN_MARKET, "baseAsset": "ETH", "quoteAsset": "BTC",
+                "tickSize": "0.00001", "sizeIncrement": "0.0001",
+                "amountIncrement": "0.00000001", "minOrderAmount": "0.0001",
+            }]));
+        }
         let listed = param(request, "pair").is_none_or(|wanted| wanted == MARKET);
         return ok(&json!(if listed { vec![pair] } else { Vec::new() }));
     }
@@ -235,6 +244,13 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
             "pair": MARKET, "timestamp": format_rfc3339_ms(state.now()),
             "bids": [{"price": BID, "quantity": "5", "totalQuantity": "5"}],
             "asks": [{"price": ASK, "quantity": "5", "totalQuantity": "5"}],
+        }));
+    }
+    if get && path == format!("/v1/orderbook/{COIN_MARKET}") {
+        return ok(&json!({
+            "pair": COIN_MARKET, "timestamp": format_rfc3339_ms(state.now()),
+            "bids": [{"price": "0.04990", "quantity": "5", "totalQuantity": "5"}],
+            "asks": [{"price": "0.05000", "quantity": "5", "totalQuantity": "5"}],
         }));
     }
     if request.method == "POST" && path == "/v1/account/orders" {

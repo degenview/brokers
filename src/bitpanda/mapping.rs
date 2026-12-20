@@ -146,7 +146,7 @@ pub fn fill_from(trade: &TradeDto) -> Option<LiveFill> {
         product: ProductId::new(&trade.pair),
         side: side_of(&trade.side)?,
         price: decimal(&trade.price)?,
-        size: decimal(&trade.amount)?,
+        size: decimal(&trade.quantity).or_else(|| decimal(&trade.amount))?,
         fee: trade
             .fee
             .as_ref()
@@ -216,4 +216,48 @@ pub fn order_body(draft: &OrderDraft) -> Result<Value> {
         }
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trade_is_read_under_either_name_of_its_size() {
+        for name in ["amount", "quantity"] {
+            let mut row = json!({
+                "id": "t", "orderId": "o", "pair": "BTC-EUR", "side": "Sell",
+                "price": "50000", "executedAt": "2026-09-11T12:15:30.000Z",
+            });
+            row[name] = "0.15".into();
+            let trade: TradeDto = serde_json::from_value(row).expect("a trade");
+            let fill = fill_from(&trade).expect("a fill");
+            assert_eq!(fill.size.to_string(), "0.15", "{name}");
+        }
+    }
+
+    /// The shape the live API answers for an order with no fill yet: an empty fee object, an
+    /// average of "0", an `executedAt` though nothing executed, and times to the microsecond.
+    #[test]
+    fn an_unfilled_order_shows_no_fill_fee_or_average() {
+        let order: OrderDto = serde_json::from_value(json!({
+            "id": "o", "pair": "BTC-EUR", "side": "Sell", "type": "Limit", "status": "new",
+            "pricedIn": "BTC", "quantity": "0.00049", "amount": "39.5", "limitPrice": "80000.00",
+            "triggerPrice": null, "filledQuantity": "0", "filledAmount": "0",
+            "filledPercentage": "0.00", "filledAveragePrice": "0",
+            "fee": {"amount": null, "currency": null}, "timeInForce": "GTC",
+            "updatedAt": "2026-08-29T07:09:11.548183Z",
+            "createdAt": "2026-08-29T07:09:10.892300Z",
+            "executedAt": "2026-08-29T07:09:10.879581Z", "endTime": null,
+        }))
+        .expect("an order");
+        let order = order_from(&order).expect("an order");
+        assert_eq!(order.status, OrderStatus::Open);
+        assert_eq!(order.average_price, None);
+        assert!(order.filled_size.is_zero() && order.fees.is_zero());
+        assert_eq!(
+            order.created_ms,
+            parse_rfc3339_ms("2026-08-29T07:09:10.892Z")
+        );
+    }
 }

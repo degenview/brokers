@@ -6,6 +6,7 @@
 //! title says an upstream error occurred leaves the outcome of an order unknown.
 
 use serde_json::Value;
+use std::collections::HashSet;
 
 use crate::error::{BrokerError, ErrorKind, Result};
 use crate::http::HttpClient;
@@ -76,13 +77,18 @@ impl Api {
         }
     }
 
-    /// Every row of a paged list.
+    /// Every row of a paged list, each once: an order that changes while the pages are read
+    /// moves to the top and can be answered twice.
     pub fn list(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen = HashSet::new();
         for _ in 0..MAX_PAGES {
             let (page, next) = self.page(path, query, cursor.as_deref())?;
-            rows.extend(page);
+            rows.extend(page.into_iter().filter(|row| {
+                let id = row.get("id").and_then(Value::as_str);
+                id.is_none_or(|id| seen.insert(id.to_owned()))
+            }));
             match next {
                 Some(next) => cursor = Some(next),
                 None => return Ok(rows),

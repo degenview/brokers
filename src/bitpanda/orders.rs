@@ -18,7 +18,7 @@ use crate::model::orders::{
 };
 use crate::model::types::{
     ClientOrderId, LiveFill, LiveOrder, OrderDraft, OrderId, OrderKind, OrderSize, OrderStatus,
-    Side,
+    ProductSpec, Side,
 };
 
 const DEFAULT_PAGE: u32 = 100;
@@ -46,6 +46,16 @@ fn path_safe(id: &OrderId) -> Result<&str> {
                 "This is not an order that Bitpanda listed.",
             )
         })
+}
+
+/// The places a fee, charged in the quote asset, is rounded to: the cent for money, and the
+/// pair's own steps where those are finer, as they are when the quote asset is a coin.
+fn fee_places(spec: &ProductSpec) -> u32 {
+    if spec.quote_increment > Decimal::ZERO {
+        spec.quote_increment.normalize().scale().max(2)
+    } else {
+        8
+    }
 }
 
 fn seconds(ms: i64) -> String {
@@ -148,11 +158,14 @@ impl BitpandaConnection {
             )));
         }
         // The fee is charged on top, rounded up here as Fusion's own estimate does.
+        let places = fee_places(&spec);
         let fee = self
             .account()?
             .current_tier
             .and_then(|tier| decimal(&tier.fee))
-            .map(|rate| (value * rate).round_dp_with_strategy(2, RoundingStrategy::AwayFromZero));
+            .map(|rate| {
+                (value * rate).round_dp_with_strategy(places, RoundingStrategy::AwayFromZero)
+            });
         let total = match draft.side {
             Side::Buy => value + fee.unwrap_or(Decimal::ZERO),
             Side::Sell => value - fee.unwrap_or(Decimal::ZERO),

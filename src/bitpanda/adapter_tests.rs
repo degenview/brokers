@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::Bitpanda;
-use super::fake::{FakeFusion, MARKET, credentials};
+use super::fake::{COIN_MARKET, FakeFusion, MARKET, credentials};
 use crate::adapter::{Broker, Connection, Env, SystemClock};
 use crate::error::ErrorKind;
 use crate::model::orders::{CancelOutcome, FillFilter, HistoryFilter};
@@ -314,4 +314,36 @@ fn an_order_id_that_is_no_uuid_reaches_no_path() {
         .expect_err("refused");
     assert_eq!(error.kind, ErrorKind::NotFound);
     assert_eq!(exchange.requests().len(), before);
+}
+
+#[test]
+fn a_fee_in_a_coin_is_not_rounded_to_cents() {
+    let exchange = FakeFusion::start();
+    let connection = connect(&exchange);
+    let draft = OrderDraft {
+        product: ProductId::new(COIN_MARKET),
+        ..limit(Side::Buy, "1", "0.05")
+    };
+    let preview = connection.preview(&draft).expect("a preview");
+    assert!(preview.is_acceptable(), "{:?}", preview.problems);
+    assert_eq!(preview.fees, Some(d("0.000125")));
+    assert_eq!(preview.order_total, Some(d("0.050125")));
+}
+
+#[test]
+fn a_row_answered_twice_across_pages_is_listed_once() {
+    let exchange = FakeFusion::start();
+    let connection = connect(&exchange);
+    connection
+        .place(
+            &limit(Side::Buy, "0.001", "50000"),
+            &ClientOrderId::new("c-1"),
+        )
+        .expect("placed");
+    exchange.with_state(|state| {
+        let moved = state.orders[0].clone();
+        state.orders.push(moved);
+        state.page_size = 1;
+    });
+    assert_eq!(connection.open_orders().expect("open").len(), 1);
 }

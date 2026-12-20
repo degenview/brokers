@@ -56,6 +56,11 @@ are final. A cancel answered `409` is settled by reading the order.
 
 - Decimal fields arrive as strings or numbers; both are read.
 - `currentTier.fee` is a fraction (`0.0025` is 0.25 %), charged on top in the quote currency.
+- A preview rounds the fee up to the cent, or to the pair's `amountIncrement` where that is finer
+  (a quote asset that is a coin).
+- A trade's size is read as `amount`, which the reference gives, or `quantity`, which other
+  clients also accept.
+- A paged list can answer a changed order twice; rows are kept once by `id`.
 - `quantity` is in the base asset, `amount` in the quote currency when `pricedIn` names it.
 - The order list's `status=open` and `status=closed` split all orders.
 - A cancel is accepted before the order shows as cancelled.

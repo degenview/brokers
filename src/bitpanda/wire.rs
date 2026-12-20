@@ -135,6 +135,9 @@ pub struct TradeDto {
     /// The quantity in the base asset, whatever its name says.
     #[serde(default)]
     pub amount: Value,
+    /// The same figure as some answers name it; Fusion's reference says `amount`.
+    #[serde(default)]
+    pub quantity: Value,
     #[serde(default)]
     pub fee: Option<FeeDto>,
     #[serde(default)]
