@@ -27,7 +27,7 @@ use crate::model::orders::{
 };
 use crate::model::pending::{PendingJournal, PendingSubmission, new_client_order_id};
 use crate::model::quotes::QuoteBoard;
-use crate::model::reducer::{Book, Notice, OrderView, Source};
+use crate::model::reducer::{Book, Notice, NoticeKind, OrderView, Source};
 use crate::model::types::{
     AccountId, AccountRef, Balance, BrokerId, ClientOrderId, LiveFill, LiveOrder, OrderDraft,
     OrderId, ProductId, ProductSpec, Quote,
@@ -1231,8 +1231,14 @@ impl Worker {
                     self.balances_due_ms = Some(now);
                     self.note_error(&unsettled_record(&error));
                 }
+                // The row leaves the screen, so the user is told why: once, as the journal has let
+                // go of the entry and no later round sees it.
                 Ok(submit::Reconciled::NotPlaced) => {
                     self.pending.remove(&entry.client_id.0);
+                    self.deliver(vec![Notice {
+                        kind: NoticeKind::NotPlaced,
+                        order: entry.never_placed(),
+                    }]);
                     self.dirty = true;
                 }
                 Ok(submit::Reconciled::NotListedYet) => {}

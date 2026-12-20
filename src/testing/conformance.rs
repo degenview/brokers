@@ -226,6 +226,10 @@ pub fn run_all(fresh: impl Fn() -> Box<dyn Exchange>) {
             a_failed_lookup_keeps_the_unconfirmed_order,
         ),
         (
+            "an order found never to have been placed is announced once",
+            an_order_never_placed_is_announced_once,
+        ),
+        (
             "a wanted price is read and never shown once old",
             a_wanted_price_is_read_and_never_shown_once_old,
         ),
@@ -652,6 +656,51 @@ fn an_accepted_order_stays_visible_when_its_record_cannot_be_closed(exchange: &d
     });
     assert_eq!(exchange.order_posts(), 1);
     assert_eq!(f.snapshot().working_orders().count(), 1);
+    f.runtime.stop();
+}
+
+fn an_order_never_placed_is_announced_once(exchange: &dyn Exchange) {
+    use crate::adapter::{Clock, SystemClock};
+    use crate::model::pending::PendingSubmission;
+    use crate::submit::SETTLE_MS;
+    let journal = Arc::new(MemoryJournal::new());
+    let client_id = crate::model::types::ClientOrderId::new("never-arrived");
+    let broker = exchange.broker().descriptor().id;
+    journal
+        .record(&PendingSubmission {
+            broker,
+            account: exchange.account(),
+            client_id: client_id.clone(),
+            draft: exchange.draft(),
+            // Just sent, so it is not yet believed to be missing.
+            created_ms: SystemClock.now_ms(),
+        })
+        .unwrap();
+    let f = Fixture::start_with(exchange, journal);
+    f.wait_live();
+    wait_until("the unconfirmed order to be shown", || {
+        f.snapshot().pending.len() == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(f.snapshot().pending.len(), 1, "too early to say");
+    assert!(f.notices.kinds().is_empty());
+
+    f.clock.advance(SETTLE_MS);
+    wait_until("the lookup to give up on it", || {
+        f.snapshot().pending.is_empty() && !f.notices.kinds().is_empty()
+    });
+    // Long enough for more rounds of the runtime, which must not say it again.
+    f.clock.advance(SETTLE_MS);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(f.notices.kinds(), [NoticeKind::NotPlaced]);
+    {
+        let notices = f.notices.0.lock().expect("notices");
+        let order = &notices[0].order;
+        assert_eq!(order.client_id, Some(client_id));
+        assert_eq!(order.product, exchange.draft().product);
+    }
+    assert!(f.journal.unresolved(broker).unwrap().is_empty());
+    assert_eq!(exchange.order_posts(), 0, "nothing is sent");
     f.runtime.stop();
 }
 
