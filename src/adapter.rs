@@ -14,6 +14,7 @@ use crate::model::orders::{
     CancelResult, EditOutcome, EditPreview, FeeSummary, FillFilter, HistoryFilter, OrderChange,
     OrderPreview, Page, PlacedOrder,
 };
+use crate::model::pending::PendingSubmission;
 use crate::model::types::{
     AccountRef, Balance, BrokerId, ClientOrderId, LiveFill, LiveOrder, OrderDraft, OrderId,
     Permissions, ProductId, ProductSpec, Quote,
@@ -419,6 +420,13 @@ pub trait Connection: Send + Sync {
     ) -> Result<Option<LiveOrder>> {
         let _ = product;
         self.find_by_client_id(client_id, since_ms)
+    }
+
+    /// The order an unresolved submission led to, at or after `since_ms`. The default asks by
+    /// client order id ([`Connection::find_submission`]). A broker that keeps no id of ours has
+    /// only the order's own terms to go by, and overrides this.
+    fn find_pending(&self, entry: &PendingSubmission, since_ms: i64) -> Result<Option<LiveOrder>> {
+        self.find_submission(&entry.client_id, &entry.draft.product, since_ms)
     }
 
     /// The order that replaced `order`, for a broker whose edit ends the old order under a new id.

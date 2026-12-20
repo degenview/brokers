@@ -204,6 +204,7 @@ impl BitvavoConnection {
             permissions: Permissions {
                 can_view: true,
                 can_trade: true,
+                trade_unstated: true,
                 // This crate never asks for, and never uses, the right to withdraw.
                 can_transfer: false,
             },

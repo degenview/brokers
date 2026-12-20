@@ -206,6 +206,7 @@ impl AlpacaConnection {
             permissions: Permissions {
                 can_view: true,
                 can_trade: block.is_none(),
+                trade_unstated: false,
                 // The Trading API has no endpoint that moves funds, so a key cannot.
                 can_transfer: false,
             },

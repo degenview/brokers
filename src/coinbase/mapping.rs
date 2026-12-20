@@ -3,13 +3,13 @@
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::time::{format_rfc3339_ms, parse_rfc3339_ms};
 use super::wire::{FillDto, OrderDto, parse_decimal};
 use crate::error::{BrokerError, ErrorKind, Result};
 use crate::model::types::{
     ClientOrderId, Liquidity, LiveFill, LiveOrder, OrderDraft, OrderId, OrderKind, OrderSize,
     OrderStatus, OrderType, ProductId, Side, StopDirection, TimeInForce,
 };
+use crate::time::{format_rfc3339_ms, parse_rfc3339_ms};
 
 fn side_text(side: Side) -> &'static str {
     match side {

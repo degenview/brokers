@@ -177,7 +177,7 @@ pub fn reconcile(
 ) -> Result<Reconciled> {
     own_account(connection, entry)?;
     let since = entry.created_ms.saturating_sub(LOOKBACK_MS);
-    match connection.find_submission(&entry.client_id, &entry.draft.product, since)? {
+    match connection.find_pending(entry, since)? {
         Some(order) => {
             // Found: it is live whether or not the journal can be told.
             match journal.resolve(
@@ -243,7 +243,12 @@ pub fn retry(
         }
         Reconciled::NotListedYet | Reconciled::NotPlaced => {}
     }
-    // The lookup settled the entry as not placed; record it again for the new attempt.
-    journal.record(entry).map_err(journal_failure)?;
-    send(connection, journal, entry)
+    // The lookup settled the entry as not placed; record it again for the new attempt, dated now:
+    // a lost reply to this one is judged by when it was sent, not by when the first one was.
+    let entry = PendingSubmission {
+        created_ms: now_ms,
+        ..entry.clone()
+    };
+    journal.record(&entry).map_err(journal_failure)?;
+    send(connection, journal, &entry)
 }

@@ -1,5 +1,4 @@
-//! RFC 3339 timestamps as Coinbase sends them (`2026-11-09T12:00:00.123456Z`), without a date
-//! library.
+//! RFC 3339 timestamps (`2026-11-09T12:00:00.123456Z`), without a date library.
 
 /// Milliseconds since the Unix epoch, or `None` when the text is not a UTC/offset RFC 3339 time.
 pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
@@ -46,6 +45,7 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
     Some(((days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs) * 1000) + millis)
 }
 
+#[allow(dead_code)] // Not every adapter writes times.
 /// `2026-11-09T12:00:00.123Z` for a Unix time in milliseconds.
 pub fn format_rfc3339_ms(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
@@ -61,6 +61,7 @@ pub fn format_rfc3339_ms(ms: i64) -> String {
     )
 }
 
+#[allow(dead_code)] // Not every adapter writes times.
 /// The inverse of [`days_from_civil`].
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
@@ -146,12 +147,12 @@ mod tests {
     }
 
     #[test]
-    fn handles_leap_days_and_the_unset_time_coinbase_uses() {
+    fn handles_leap_days_and_the_unset_time() {
         assert_eq!(
             parse_rfc3339_ms("2024-02-29T00:00:00Z"),
             Some(1_709_164_800_000)
         );
-        // Coinbase writes "no end time" as the year 1.
+        // "No end time" is written as the year 1.
         assert!(parse_rfc3339_ms("0001-01-01T00:00:00Z").unwrap() < 0);
     }
 }

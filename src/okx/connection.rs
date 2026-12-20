@@ -202,6 +202,7 @@ impl OkxConnection {
             permissions: Permissions {
                 can_view: true,
                 can_trade: block.is_none(),
+                trade_unstated: false,
                 can_transfer: granted("withdraw"),
             },
             accounts: vec![AccountRef {

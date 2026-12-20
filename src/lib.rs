@@ -15,6 +15,8 @@
 //!   account WebSocket.
 //! * `robinhood` (feature `robinhood`): Robinhood crypto (US dollar markets), over its Crypto
 //!   Trading API; its account is polled, as it has no stream.
+//! * `bitpanda` (feature `bitpanda`): Bitpanda Fusion spot, over its REST API; its account is
+//!   polled, as it has no stream.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -37,6 +39,8 @@ pub mod ws;
 pub mod alpaca;
 #[cfg(feature = "binance")]
 pub mod binance;
+#[cfg(feature = "bitpanda")]
+pub mod bitpanda;
 #[cfg(feature = "bitvavo")]
 pub mod bitvavo;
 #[cfg(feature = "coinbase")]
@@ -50,6 +54,8 @@ pub mod robinhood;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+#[cfg(any(feature = "coinbase", feature = "bitpanda"))]
+mod time;
 
 pub use adapter::{
     AccountModel, Broker, ClientIdRules, Clock, Connection, CredentialField, Descriptor, Env,
@@ -88,6 +94,7 @@ mod guard_tests {
                             || name == "alpaca"
                             || name == "bitvavo"
                             || name == "robinhood"
+                            || name == "bitpanda"
                     })
                 {
                     continue;
@@ -126,6 +133,7 @@ mod guard_tests {
                 "alpaca",
                 "bitvavo",
                 "robinhood",
+                "bitpanda",
             ] {
                 assert!(
                     !lower.contains(name),

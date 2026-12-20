@@ -434,6 +434,10 @@ pub struct AccountRef {
 pub struct Permissions {
     pub can_view: bool,
     pub can_trade: bool,
+    /// The venue does not say what a credential may trade, so `can_trade` only means that nothing
+    /// is known to forbid it: the venue refuses an order from a key that may not place one. An
+    /// application must not tell the user that such a key is allowed to.
+    pub trade_unstated: bool,
     /// Whether the credential could move funds. DegenView never does, so a `true` here is a
     /// warning to the user, not a feature.
     pub can_transfer: bool,

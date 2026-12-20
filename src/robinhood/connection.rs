@@ -105,6 +105,7 @@ impl RobinhoodConnection {
             permissions: Permissions {
                 can_view: true,
                 can_trade: true,
+                trade_unstated: true,
                 // The Crypto Trading API moves nothing out of an account.
                 can_transfer: false,
             },

@@ -1807,6 +1807,7 @@ mod order_block_tests {
             permissions: Permissions {
                 can_view: true,
                 can_trade: true,
+                trade_unstated: false,
                 can_transfer: false,
             },
             accounts: Vec::<AccountRef>::new(),
