@@ -59,6 +59,9 @@ pub enum NoticeKind {
     Cancelled,
     Rejected,
     Expired,
+    /// An order sent whose answer was lost turned out not to exist: looked up long enough, the
+    /// broker does not have it. Its `order` is what was sent, under the client order id.
+    NotPlaced,
 }
 
 /// Something worth telling the user, produced once.

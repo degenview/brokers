@@ -9,7 +9,12 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{AccountId, BrokerId, ClientOrderId, OrderDraft, OrderId};
+use rust_decimal::Decimal;
+
+use super::types::{
+    AccountId, BrokerId, ClientOrderId, LiveOrder, OrderDraft, OrderId, OrderKind, OrderSize,
+    OrderStatus,
+};
 use crate::adapter::ClientIdRules;
 
 /// A submission that has been recorded and not yet resolved.
@@ -29,6 +34,64 @@ pub struct PendingSubmission {
 }
 
 impl PendingSubmission {
+    /// What was sent, as an order that never came to be: for telling the user so. It has no id at
+    /// the broker, so the client order id stands in for one.
+    pub(crate) fn never_placed(&self) -> LiveOrder {
+        let (size, tif, limit_price, stop_price, stop_direction, post_only) = match self.draft.kind
+        {
+            OrderKind::Market { size } => (size, None, None, None, None, false),
+            OrderKind::Limit {
+                base_size,
+                price,
+                tif,
+                post_only,
+            } => (
+                OrderSize::Base(base_size),
+                Some(tif),
+                Some(price),
+                None,
+                None,
+                post_only,
+            ),
+            OrderKind::StopLimit {
+                base_size,
+                stop_price,
+                limit_price,
+                direction,
+                tif,
+            } => (
+                OrderSize::Base(base_size),
+                Some(tif),
+                Some(limit_price),
+                Some(stop_price),
+                Some(direction),
+                false,
+            ),
+        };
+        LiveOrder {
+            id: OrderId::new(&self.client_id.0),
+            client_id: Some(self.client_id.clone()),
+            product: self.draft.product.clone(),
+            side: self.draft.side,
+            order_type: self.draft.order_type(),
+            status: OrderStatus::Failed,
+            tif,
+            size: Some(size),
+            limit_price,
+            stop_price,
+            stop_direction,
+            post_only,
+            filled_size: Decimal::ZERO,
+            filled_value: Decimal::ZERO,
+            average_price: None,
+            fees: Decimal::ZERO,
+            created_ms: Some(self.created_ms),
+            updated_ms: None,
+            reason: None,
+            stop_triggered: false,
+        }
+    }
+
     /// Whether a session on `account` may look this submission up, settle it or send it again.
     /// Never true for a record with no account, nor for an empty `account`.
     pub fn belongs_to(&self, account: &AccountId) -> bool {
