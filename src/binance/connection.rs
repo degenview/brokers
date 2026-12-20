@@ -149,6 +149,7 @@ impl BinanceConnection {
             permissions: Permissions {
                 can_view: true,
                 can_trade: restrictions.enable_spot_and_margin_trading && account.can_trade,
+                trade_unstated: false,
                 can_transfer: restrictions.enable_withdrawals
                     || restrictions.enable_internal_transfer
                     || restrictions.permits_universal_transfer,

@@ -60,6 +60,8 @@ pub struct State {
     pub upstream_error_after_create: bool,
     pub rate_limit_next: usize,
     pub revoked: bool,
+    /// The key has the Read scope only: whatever changes an order is answered 403.
+    pub read_only: bool,
     /// Polls for changed orders still to be answered with a 503.
     pub fail_polls: usize,
     /// How often the order poll has come up: at first, and after each outage.
@@ -202,6 +204,9 @@ fn answer(state: &mut State, request: &RecordedRequest) -> Reply {
     }
     if state.revoked || request.header(HEADER_KEY) != Some(API_KEY) {
         return error(401, "unauthorized", "Credentials / Access token wrong");
+    }
+    if state.read_only && !get {
+        return error(403, "FORBIDDEN", "Forbidden");
     }
     if state.rate_limit_next > 0 {
         state.rate_limit_next -= 1;

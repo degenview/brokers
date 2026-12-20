@@ -19,8 +19,8 @@ agree, not that either agrees with Bitpanda.
 
 One secret, sent as `x-api-key`. A Fusion key is created on the Fusion tab of the API keys page;
 a key for the Bitpanda Public API does not work. Scopes are Read, Trade and Transfer; the adapter
-needs the first two at most. Fusion does not say which scopes a key has, so a Read-only key is
-refused when it places an order. There is no account id to read: the journal's account is derived
+needs the first two at most. Fusion does not say which scopes a key has, so the session is marked
+`trade_unstated` and a Read-only key is refused when it places an order. There is no account id to read: the journal's account is derived
 from a hash of the key, so a new key is a new account.
 
 ## What Fusion does not have, and what stands in

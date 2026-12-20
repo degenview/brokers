@@ -107,6 +107,7 @@ impl BitpandaConnection {
             permissions: Permissions {
                 can_view: true,
                 can_trade: true,
+                trade_unstated: true,
                 // The Fusion API moves nothing out of an account.
                 can_transfer: false,
             },

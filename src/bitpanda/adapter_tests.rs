@@ -73,6 +73,10 @@ fn the_account_balances_markets_and_prices_are_read() {
             .starts_with("key-")
     );
     assert!(connection.session().permissions.can_trade);
+    assert!(
+        connection.session().permissions.trade_unstated,
+        "Fusion says no scopes, so nothing may claim the key can trade"
+    );
     assert!(!connection.session().permissions.can_transfer);
 
     let balances = connection.balances().expect("balances");
@@ -302,6 +306,21 @@ fn a_retried_order_whose_reply_is_lost_is_waited_for_again() {
         submit::reconcile(connection.as_ref(), &journal, &kept[0], sent + 1_000).unwrap(),
         Reconciled::Placed(_)
     ));
+}
+
+#[test]
+fn a_read_only_key_is_refused_as_a_permission_and_nothing_stays_unconfirmed() {
+    let exchange = FakeFusion::start();
+    exchange.with_state(|s| s.read_only = true);
+    let connection = connect(&exchange);
+    let error = connection
+        .place(
+            &limit(Side::Buy, "0.001", "50000"),
+            &ClientOrderId::new("c-1"),
+        )
+        .expect_err("refused");
+    assert_eq!(error.kind, ErrorKind::Permission);
+    exchange.with_state(|s| assert!(s.orders.is_empty()));
 }
 
 #[test]

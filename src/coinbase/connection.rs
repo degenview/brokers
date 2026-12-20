@@ -132,6 +132,7 @@ impl CoinbaseConnection {
             permissions: Permissions {
                 can_view: permissions.can_view,
                 can_trade: permissions.can_trade,
+                trade_unstated: false,
                 can_transfer: permissions.can_transfer,
             },
             accounts: vec![AccountRef {
@@ -170,6 +171,7 @@ impl CoinbaseConnection {
                 permissions: Permissions {
                     can_view: true,
                     can_trade: true,
+                    trade_unstated: false,
                     can_transfer: false,
                 },
                 accounts: vec![AccountRef {
@@ -603,6 +605,7 @@ mod tests {
             Permissions {
                 can_view: true,
                 can_trade: true,
+                trade_unstated: false,
                 can_transfer: false
             }
         );
