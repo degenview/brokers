@@ -91,6 +91,22 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl BybitConnection {
     /// Checks the key and reads what it may do. Reads only.
     pub fn open(credentials: &Credentials, env: &Env) -> Result<Self> {
+        Self::open_at(
+            credentials,
+            env,
+            env.base_url().unwrap_or(BASE_URL),
+            env.ws_url().unwrap_or(WS_URL),
+        )
+    }
+
+    /// [`BybitConnection::open`] on the hosts given: the service's own, a loopback test double
+    /// (through [`Env`]), or, in tests, the testnet (`testnet.rs`).
+    pub(super) fn open_at(
+        credentials: &Credentials,
+        env: &Env,
+        base_url: &str,
+        ws_url: &str,
+    ) -> Result<Self> {
         if !DESCRIPTOR.missing_fields(credentials).is_empty() {
             return Err(BrokerError::new(
                 ErrorKind::Invalid,
@@ -102,7 +118,7 @@ impl BybitConnection {
         let signer = Arc::new(BybitSigner::new(key, secret, Arc::clone(&env.clock)));
         let secrets: Vec<String> = credentials.secret_values().map(str::to_owned).collect();
         let http = HttpClient::new(
-            env.base_url().unwrap_or(BASE_URL),
+            base_url,
             Arc::clone(&signer) as Arc<dyn RequestSigner>,
             Scrubber::new(secrets.iter().map(String::as_str)),
             env.request_gap(DESCRIPTOR.min_request_gap_ms),
@@ -185,7 +201,7 @@ impl BybitConnection {
             signer,
             session,
             clock: Arc::clone(&env.clock),
-            ws_url: env.ws_url().unwrap_or(WS_URL).to_owned(),
+            ws_url: ws_url.to_owned(),
             timing: env.stream_timing,
             network: Arc::clone(env.network()),
             secrets,
@@ -388,12 +404,9 @@ impl Connection for BybitConnection {
     }
 
     fn product(&self, id: &ProductId) -> Result<ProductSpec> {
-        let specs = match self.read_specs(Some(id.as_str())) {
-            Ok(specs) => specs,
-            // An unknown symbol is answered with a parameter error.
-            Err(error) if error.kind == ErrorKind::Invalid => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        // Bybit answers an unknown symbol with an empty list (read live, 2026-12-22), which is
+        // "not offered" below. An answer that could not be read is an error, not that.
+        let specs = self.read_specs(Some(id.as_str()))?;
         specs
             .into_iter()
             .find(|spec| &spec.id == id)

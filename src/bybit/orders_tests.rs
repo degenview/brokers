@@ -521,8 +521,13 @@ fn open_orders_are_read_to_the_end_page_by_page() {
         .collect();
     assert_eq!(reads.len(), 3);
     assert!(reads[0].query().contains("limit=50") && !reads[0].query().contains("cursor"));
+    // Bybit writes a cursor already percent-encoded (`50%3A1672...`); it has to reach Bybit encoded
+    // once, not twice, and signed as sent (the fake refuses a signature over any other text, and a
+    // cursor that is still escaped after its one decoding).
     assert!(
-        reads[1].query().contains("cursor=page%3A50"),
+        reads[1]
+            .query()
+            .contains("cursor=50%3A1672217748287%2C50%3A1672217748287%2B%2F%3D"),
         "{}",
         reads[1].query()
     );

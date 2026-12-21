@@ -268,7 +268,7 @@ fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
 fn handle(message: &Value, stage: Stage, sink: &dyn EventSink) -> Handled {
     match text_of(message, "op") {
         op @ ("auth" | "subscribe") => {
-            let accepted = message.get("success").and_then(Value::as_bool) == Some(true);
+            let accepted = succeeded(message);
             return match (op, accepted) {
                 ("auth", true) => Handled::LoggedIn,
                 ("subscribe", true) => Handled::Subscribed,
@@ -283,7 +283,7 @@ fn handle(message: &Value, stage: Stage, sink: &dyn EventSink) -> Handled {
         _ => {}
     }
     // A refusal that names no operation, while the stream is being set up.
-    if message.get("success").and_then(Value::as_bool) == Some(false) {
+    if succeeded_or_refused(message) == Some(false) {
         let what = match stage {
             Stage::Authenticating => "the server refused the login",
             Stage::Subscribing => "the server refused the subscription",
@@ -312,8 +312,29 @@ fn handle(message: &Value, stage: Stage, sink: &dyn EventSink) -> Handled {
     Handled::Done
 }
 
+/// Whether an answer to a login or a subscription says it worked. Bybit's service says it with
+/// `"success": true` (read live, 2026-12-22); ccxt also accepts an answer that has no `success` but
+/// `"retCode": 0`, which is the shape of Bybit's REST envelope, so that is read too.
+fn succeeded(message: &Value) -> bool {
+    succeeded_or_refused(message) == Some(true)
+}
+
+/// `Some(true)` for a success, `Some(false)` for a refusal, `None` for a message that says neither.
+fn succeeded_or_refused(message: &Value) -> Option<bool> {
+    if let Some(success) = message.get("success").and_then(Value::as_bool) {
+        return Some(success);
+    }
+    message
+        .get("retCode")
+        .and_then(Value::as_i64)
+        .map(|code| code == 0)
+}
+
 fn refusal(what: &str, message: &Value) -> String {
-    let reason = text_of(message, "ret_msg");
+    let mut reason = text_of(message, "ret_msg");
+    if reason.is_empty() {
+        reason = text_of(message, "retMsg");
+    }
     if reason.is_empty() {
         what.to_owned()
     } else {
@@ -425,6 +446,65 @@ mod tests {
         let bare = json!({"success": false, "ret_msg": "Request not authorized"});
         assert!(matches!(
             handle(&bare, Stage::Authenticating, &sink),
+            Handled::Failed(_)
+        ));
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_answer_with_a_return_code_and_no_success_flag_is_read_by_its_code() {
+        let sink = Collect::default();
+        let ok = json!({"retCode": 0, "retMsg": "OK", "op": "auth", "connId": "c"});
+        assert_eq!(handle(&ok, Stage::Authenticating, &sink), Handled::LoggedIn);
+        let ok = json!({"retCode": 0, "retMsg": "OK", "op": "subscribe"});
+        assert_eq!(handle(&ok, Stage::Subscribing, &sink), Handled::Subscribed);
+        let refused = json!({"retCode": 10003, "retMsg": "API key is invalid.", "op": "auth"});
+        assert_eq!(
+            handle(&refused, Stage::Authenticating, &sink),
+            Handled::Failed("the server refused the login: API key is invalid.".to_owned())
+        );
+        // An answer that says neither is not a login.
+        let silent = json!({"op": "auth"});
+        assert!(matches!(
+            handle(&silent, Stage::Authenticating, &sink),
+            Handled::Failed(_)
+        ));
+    }
+
+    /// The messages Bybit's testnet sent to a made-up key (2026-12-22), as they came. Bybit does not
+    /// close the socket after a refused login: the stream has to, or it would wait for ever.
+    #[test]
+    fn what_bybit_really_says_to_a_login_that_is_not_known() {
+        let sink = Collect::default();
+        let message = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let pong = message(include_str!("fixtures/ws_private_pong.json"));
+        assert_eq!(handle(&pong, Stage::Live, &sink), Handled::Done);
+        // A heartbeat before the login is answered all the same, and is no refusal.
+        assert_eq!(handle(&pong, Stage::Authenticating, &sink), Handled::Done);
+        let public = message(include_str!("fixtures/ws_public_pong.json"));
+        assert_eq!(handle(&public, Stage::Live, &sink), Handled::Done);
+
+        let refused = message(include_str!("fixtures/ws_private_auth_refused.json"));
+        assert_eq!(
+            handle(&refused, Stage::Authenticating, &sink),
+            Handled::Failed("the server refused the login: API key is invalid.".to_owned())
+        );
+        for text in [
+            include_str!("fixtures/ws_private_subscribe_unauthorized.json"),
+            include_str!("fixtures/ws_private_subscribe_unknown_topic.json"),
+        ] {
+            assert!(matches!(
+                handle(&message(text), Stage::Subscribing, &sink),
+                Handled::Failed(reason) if reason.contains("subscription")
+            ));
+        }
+        // A message of an operation Bybit does not know, naming it: still a refusal.
+        assert!(matches!(
+            handle(
+                &message(include_str!("fixtures/ws_private_unknown_op.json")),
+                Stage::Live,
+                &sink
+            ),
             Handled::Failed(_)
         ));
         assert!(sink.0.lock().unwrap().is_empty());

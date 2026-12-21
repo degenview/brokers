@@ -17,6 +17,8 @@ mod mapping;
 mod orders;
 pub mod signer;
 mod stream;
+#[cfg(feature = "testing")]
+pub mod testnet;
 mod wire;
 
 use crate::adapter::{Broker, Connection, Descriptor, Env, MarketRef, ProductResolution};
@@ -129,6 +131,9 @@ mod stream_tests;
 
 #[cfg(test)]
 mod leak_tests;
+
+#[cfg(test)]
+mod live_shapes_tests;
 
 #[cfg(test)]
 mod conformance_tests {

@@ -20,6 +20,38 @@ use serde_json::Value;
 use crate::error::{BrokerError, ErrorKind, Result};
 use crate::http::HttpClient;
 
+/// A `nextPageCursor` as the text to send back.
+///
+/// Bybit writes cursors already percent-encoded (`"page_token%3D39380%26"`, `"132766%3A2%2C132766%3A2"`
+/// in its own examples), so that one can be put in a URL as it is: the official client and ccxt put
+/// them there unchanged, and Bybit decodes the query once to get the cursor. This crate encodes
+/// every value, so a cursor is decoded first and then encoded like anything else; encoded twice, it
+/// would reach Bybit as `...%3A...` text. A `%` that does not start an escape is left alone.
+pub(super) fn unquote_cursor(cursor: &str) -> String {
+    let bytes = cursor.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .filter(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| cursor.to_owned())
+}
+
 /// The longest Bybit string that is repeated in an error.
 const ECHO_LIMIT: usize = 140;
 /// How long a rate-limited answer asks to wait. Bybit counts in one-second windows per account.
@@ -42,9 +74,23 @@ impl Api {
 
     /// [`Api::read`] and Bybit's own time on the answer, in milliseconds (0 when it sent none).
     pub fn read_stamped(&self, path: &str, query: &[(&str, &str)]) -> Result<(Value, i64)> {
+        // The client percent-encodes every value once. A cursor already is percent-encoded text, so
+        // it is decoded first: what then goes out is what Bybit wrote, encoded once.
+        let query: Vec<(&str, String)> = query
+            .iter()
+            .map(|(key, value)| {
+                let value = if *key == "cursor" {
+                    unquote_cursor(value)
+                } else {
+                    (*value).to_owned()
+                };
+                (*key, value)
+            })
+            .collect();
+        let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let answer = self
             .http
-            .get(path, query)
+            .get(path, &query)
             .map_err(|error| self.refine(error))?;
         let time = answer.get("time").and_then(Value::as_i64).unwrap_or(0);
         self.open(&answer, false).map(|result| (result, time))
@@ -157,12 +203,12 @@ fn rate_limited() -> BrokerError {
 /// Codes that say the request was refused before anything was carried out: bad parameters, a price
 /// or size off the market's rules, not enough balance, a market that cannot be traded.
 const REFUSALS: &[i64] = &[
-    10001, 10008, 10024, 10027, 10028, 10029, 100028, 110004, 110007, 110012, 110017, 110020,
-    110064, 110066, 110067, 110068, 110070, 170010, 170011, 170019, 170031, 170033, 170034, 170036,
-    170037, 170105, 170115, 170116, 170117, 170121, 170124, 170130, 170131, 170132, 170133, 170134,
-    170135, 170136, 170137, 170140, 170148, 170151, 170157, 170159, 170192, 170193, 170194, 170197,
-    170198, 170201, 170202, 170203, 170204, 170206, 170210, 170217, 170218, 170221, 170224, 170227,
-    170228, 170229, 170241, 170312, 170313, 170341,
+    10001, 10008, 10020, 10024, 10027, 10028, 10029, 100028, 110004, 110007, 110012, 110017,
+    110020, 110064, 110066, 110067, 110068, 110070, 170010, 170011, 170019, 170031, 170033, 170034,
+    170036, 170037, 170105, 170115, 170116, 170117, 170121, 170124, 170130, 170131, 170132, 170133,
+    170134, 170135, 170136, 170137, 170140, 170148, 170151, 170157, 170159, 170192, 170193, 170194,
+    170197, 170198, 170201, 170202, 170203, 170204, 170206, 170210, 170217, 170218, 170221, 170224,
+    170227, 170228, 170229, 170241, 170312, 170313, 170341,
 ];
 
 /// Codes that say Bybit could not finish: the request may or may not have been carried out.
@@ -196,6 +242,11 @@ fn classify_kind(code: i64, msg: &str, write: bool) -> BrokerError {
             ErrorKind::Auth,
             "Bybit did not accept the signature of this request. Check that the secret key belongs to this API key and was copied whole.",
         ),
+        // Seen in ccxt and Hummingbot's code, not in Bybit's list of codes.
+        33004 => BrokerError::new(
+            ErrorKind::Auth,
+            "This API key has expired. Create a new one in Bybit's API settings, with an IP address bound to it so that it does not expire again.",
+        ),
         10009 => BrokerError::new(
             ErrorKind::Auth,
             "Bybit has banned this computer's IP address for now. Wait and try again later.",
@@ -217,7 +268,8 @@ fn classify_kind(code: i64, msg: &str, write: bool) -> BrokerError {
                 BrokerError::new(ErrorKind::Transient, text)
             }
         }
-        10006 | 170005 | 170222 => rate_limited(),
+        // 10018 is the IP limit: in ccxt's list of codes, not in Bybit's own.
+        10006 | 10018 | 170005 | 170222 => rate_limited(),
         // A reused client id: the earlier order may be this very one.
         170141 | 110072 | 110030 => {
             if write {
@@ -278,13 +330,29 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_is_unescaped_once_so_that_it_is_sent_encoded_once() {
+        // Cursors as Bybit's own examples write them.
+        assert_eq!(unquote_cursor("page_token%3D39380%26"), "page_token=39380&");
+        assert_eq!(
+            unquote_cursor("132766%3A2%2C132766%3A2"),
+            "132766:2,132766:2"
+        );
+        // Text that is not escaped stays as it is, a lone percent sign too.
+        assert_eq!(unquote_cursor("a+b/c=="), "a+b/c==");
+        assert_eq!(unquote_cursor("100%"), "100%");
+        assert_eq!(unquote_cursor("5%zz%+4%4"), "5%zz%+4%4");
+        // Not UTF-8 once unescaped: left alone rather than corrupted.
+        assert_eq!(unquote_cursor("%ff%fe"), "%ff%fe");
+    }
+
+    #[test]
     fn credentials_permissions_and_limits_are_told_apart() {
-        for code in [10003, 10004, 10007, 10009, 10010] {
+        for code in [10003, 10004, 10007, 10009, 10010, 33004] {
             assert_eq!(kind(code, false), ErrorKind::Auth, "{code}");
             assert_eq!(kind(code, true), ErrorKind::Auth, "{code}");
         }
         assert_eq!(kind(10005, true), ErrorKind::Permission);
-        for code in [10006, 170005, 170222] {
+        for code in [10006, 10018, 170005, 170222] {
             assert_eq!(
                 kind(code, true),
                 ErrorKind::RateLimited {

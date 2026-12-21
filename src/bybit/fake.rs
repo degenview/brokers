@@ -123,6 +123,9 @@ pub struct State {
     /// The unified wallet states `availableToWithdraw` (the balance less what orders lock and less
     /// a reserve of 10% of it); off, it leaves the field empty.
     pub reports_withdrawable: bool,
+    /// Serve the market list and the prices as Bybit's live service answered them (the files in
+    /// `fixtures/`): BTCUSDT with its real rules, USDTBRL with no book, other markets unknown.
+    pub live_market_data: bool,
     /// Answer these paths (`/v5/order/history`...) with a success that carries no `list` at all.
     pub omit_lists: Vec<String>,
     /// Fees are paid in this coin.
@@ -154,6 +157,7 @@ impl Default for State {
             margin_in_use: false,
             reports_withdrawable: false,
             omit_lists: Vec::new(),
+            live_market_data: false,
             fee_currency: "BTC".to_owned(),
             requests_seen: Vec::new(),
             timestamps_seen: Vec::new(),
@@ -226,6 +230,12 @@ impl FakeBybit {
                 .requests_seen
                 .push(format!("{} {}", request.method, request.path()));
             if state.revoked && !is_public(request.path()) {
+                // As Bybit's testnet answered an unknown key (read 2026-12-22): a GET of an order
+                // or account endpoint is HTTP 401 with no body at all, while the key information
+                // and every POST are 200 with the code.
+                if request.method == "GET" && request.path() != "/v5/user/query-api" {
+                    return Reply::json(401, "");
+                }
                 return refusal(10003, "API key is invalid.");
             }
             if state.rate_limit_next > 0 {
@@ -465,24 +475,37 @@ fn wallet_json(state: &State, account_type: &str) -> Value {
         "coin": [usdt, btc]}]})
 }
 
-fn page_of(items: &[Value], query: &HashMap<String, String>, most: usize) -> Value {
+/// A `nextPageCursor` shaped like Bybit's: order lists give `id%3Atime%2Cid%3Atime` (the percent
+/// signs are part of the text, not an encoding of it) and some cursors carry `+`, `/` and `=`.
+/// A client has to send the text back as it is, encoded once, and sign what it sent.
+fn cursor_after(position: usize) -> String {
+    format!("{position}%3A1672217748287%2C{position}%3A1672217748287+/=")
+}
+
+fn page_of(items: &[Value], query: &HashMap<String, String>, most: usize) -> Reply {
     let limit = query
         .get("limit")
         .and_then(|l| l.parse::<usize>().ok())
         .unwrap_or(20)
         .clamp(1, most);
-    let start: usize = query
-        .get("cursor")
-        .and_then(|c| c.strip_prefix("page:"))
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
+    // The cursor as Bybit reads it: the query is decoded once, which gives `position:time,...` (see
+    // `cursor_after`). A cursor that was escaped twice is `position%3A...` here and is no cursor.
+    let start: usize = match query.get("cursor").filter(|c| !c.is_empty()) {
+        None => 0,
+        Some(cursor) => match cursor.split(':').next().and_then(|c| c.parse().ok()) {
+            Some(start) if cursor.contains(':') => start,
+            _ => return refusal(10001, "Request parameter error: cursor is invalid."),
+        },
+    };
     let end = (start + limit).min(items.len());
     let next = if end < items.len() {
-        format!("page:{end}")
+        cursor_after(end)
     } else {
         String::new()
     };
-    json!({"category": "spot", "list": items[start.min(end)..end], "nextPageCursor": next})
+    success(
+        &json!({"category": "spot", "list": items[start.min(end)..end], "nextPageCursor": next}),
+    )
 }
 
 fn matches_filters(order: &FakeOrder, query: &HashMap<String, String>) -> bool {
@@ -542,12 +565,33 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             success(&json!({"list": [{"symbol": symbol, "takerFeeRate": "0.001",
                 "makerFeeRate": "0.0008"}]}))
         }
+        ("GET", "/v5/market/instruments-info") if state.live_market_data => Reply::json(
+            200,
+            match query.get("symbol").map(String::as_str) {
+                None => include_str!("fixtures/instruments_first_three.json"),
+                Some("BTCUSDT" | "btcusdt") => include_str!("fixtures/instruments_btcusdt.json"),
+                Some(_) => include_str!("fixtures/instruments_unknown_symbol.json"),
+            },
+        ),
+        ("GET", "/v5/market/tickers") if state.live_market_data => Reply::json(
+            200,
+            match query.get("symbol").map(String::as_str) {
+                Some("BTCUSDT") => include_str!("fixtures/tickers_btcusdt.json"),
+                Some("USDTBRL") => include_str!("fixtures/tickers_usdtbrl_no_book.json"),
+                _ => include_str!("fixtures/error_tickers_unsupported_symbol.json"),
+            },
+        ),
         ("GET", "/v5/market/instruments-info") => {
             let list = match query.get("symbol") {
                 Some(symbol) if symbol != MARKET => Vec::new(),
                 _ => vec![market_json()],
             };
             success(&json!({"category": "spot", "list": list}))
+        }
+        // Bybit's tickers answer an unknown symbol with code 10001 (read live), where the list of
+        // markets answers it with an empty list.
+        ("GET", "/v5/market/tickers") if query.get("symbol").is_some_and(|s| s != MARKET) => {
+            refusal(10001, "Not supported symbols")
         }
         ("GET", "/v5/market/tickers") => success(&json!({"category": "spot", "list": [{
             "symbol": MARKET, "bid1Price": "89999.50", "bid1Size": "1", "ask1Price": "90000.50",
@@ -597,7 +641,7 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
                 .collect();
             items.sort_by_key(|o| std::cmp::Reverse(o.id));
             let items: Vec<Value> = items.into_iter().map(order_json).collect();
-            success(&page_of(&items, &query, 50))
+            page_of(&items, &query, 50)
         }
         ("GET", "/v5/order/history") => {
             let from: i64 = query
@@ -629,7 +673,7 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
                 .collect();
             items.sort_by_key(|o| std::cmp::Reverse(o.id));
             let items: Vec<Value> = items.into_iter().map(order_json).collect();
-            success(&page_of(&items, &query, 50))
+            page_of(&items, &query, 50)
         }
         ("GET", "/v5/execution/list") => {
             let mut items: Vec<&FakeTrade> = state
@@ -647,7 +691,7 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
                 .into_iter()
                 .map(|t| trade_json(t, &state.orders))
                 .collect();
-            success(&page_of(&items, &query, 100))
+            page_of(&items, &query, 100)
         }
         _ => Reply::json(404, "{}"),
     }

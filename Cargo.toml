@@ -71,5 +71,9 @@ required-features = ["testing", "bitpanda"]
 name = "bybit_mock"
 required-features = ["testing", "bybit"]
 
+[[example]]
+name = "bybit_testnet"
+required-features = ["testing", "bybit"]
+
 [lints.rust]
 unsafe_code = "forbid"
