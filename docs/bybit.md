@@ -9,10 +9,12 @@ Sources: the official `bybit-exchange/docs` repository (the v5 pages for orders,
 accounts, errors, rate limits, the guide and the WebSocket pages), read on 2026-12-21. Bybit moves
 these pages; re-check before relying on a detail.
 
-**Nothing here was run with a Bybit key, and no order was ever placed.** The three public market
-endpoints (`/v5/market/time`, `instruments-info`, `tickers`) were also called live to read their
-real shapes. Everything private was built from the documentation. The fake exchange in
-`src/bybit/fake.rs` is **constructed** from the same documentation, not captured from the service.
+**Nothing here was run with a Bybit key, and no order was ever placed.** The public market
+endpoints, the error envelopes of a request with a made-up key and the WebSocket's replies to one
+were called live on 2026-12-22 (see "Live-verified"). Everything that needs a valid key was built
+from the documentation and from reading other clients (see "Compared with other clients"). The
+fake exchange in `src/bybit/fake.rs` is **constructed** from the documentation, not captured from
+the service, except for the files in `src/bybit/fixtures/`, which are real captures.
 Every shape listed under "Inferred" is untested against Bybit.
 
 ## Authentication
@@ -165,9 +167,11 @@ until the code has been read (`api.rs`).
   two groups.
 * "The order is not open" (`170213`, `170139`, `170142`, `170190`, `110001`) is `NotFound`; a cancel
   then reads the order to say whether it had filled or been cancelled.
-* `10003` and `10007` (key), `10004` (signature), `10009` and `10010` (address) are authentication
-  errors whatever the HTTP status; `10005` is a missing permission; `10006`, `170005`, `170222` and
-  HTTP 429 are rate limits. A bare HTTP 403 is Bybit's address limit or a region block, and a bare
+* `10003` and `10007` (key), `33004` (key expired), `10004` (signature), `10009` and `10010`
+  (address) are authentication errors whatever the HTTP status; `10005` is a missing permission and
+  `10020` (not a unified account) a refusal; `10006`, `10018`, `170005`, `170222` and HTTP 429 are
+  rate limits. (`33004` and `10018` are not in Bybit's own list of codes; they are in the lists of
+  ccxt and Hummingbot.) A bare HTTP 403 is Bybit's address limit or a region block, and a bare
   404 is a wrong path or an account mode without that endpoint: **never** "no such order".
 * `10002` (time window) on a write is `Rejected`: Bybit checks the time before it does anything.
 * The adapter spaces requests 120 ms apart (about 8 a second). Bybit's limits are 600 requests per
@@ -226,12 +230,110 @@ until the code has been read (`api.rs`).
   time range there).
 * That `order.spot` is accepted as a topic by every account type, and that the order push carries
   the same fields as REST (the documentation says it does).
-* That a wrong signature (`10004`) and a bad key (`10003`) arrive as HTTP 200 with the code, as the
-  documentation and community reports say, and that HTTP 401 also occurs; both are handled.
+* What a wrong signature (`10004`), a missing permission (`10005`), a timestamp outside the window
+  (`10002`) and a rate limit (`10006`) look like on the wire: their HTTP status and headers. Only
+  `10003` and `10001` (no key) were seen (below). Both an HTTP 401 and a 200 with the code are
+  handled for every code.
+* The `X-Bapi-Limit*` rate-limit headers: the public replies carry none, and the private ones could
+  not be read. The adapter does not use them: a rate limit is waited out for a fixed second.
 * Which fee coin Bybit charges for a given fill: the rule is documented ("Spot fee currency
   instruction"); an execution that states `feeCurrency` is used as stated.
 * That 120 ms between requests keeps one sync (about five calls) and a burst of cancels under every
   limit.
+
+## Live-verified (2026-12-22, no key)
+
+Captured from `api.bybit.com` (public) and `api-testnet.bybit.com` plus its WebSocket (a made-up key
+`test` and secret `test`; nothing sensitive was sent or kept). The bodies are in `src/bybit/fixtures/`
+and are decoded by `live_shapes_tests.rs` and `stream.rs`.
+
+* `GET /v5/market/time`: `result.timeSecond/timeNano/timeMicro` are strings, the top-level `time` is
+  milliseconds as a number.
+* `GET /v5/market/instruments-info?category=spot`: every field the adapter reads is a string
+  (`basePrecision`, `quotePrecision`, `minOrderQty`, `maxOrderQty`, `minOrderAmt`, `maxOrderAmt`,
+  `maxLimitOrderQty`, `maxMarketOrderQty`, `tickSize`); BTCUSDT's quote precision is `0.0000001`,
+  its tick `0.1`. **The full list is one answer** (494 markets, no `nextPageCursor`; `limit` is
+  ignored for spot), every one `Trading` with every rule we need. **An unknown symbol is HTTP 200
+  with an empty list**, not a parameter error (so `product()` answers "not offered").
+* `GET /v5/market/tickers?category=spot`: all prices are strings; a market with no book states
+  `bid1Price`, `bid1Size`, `ask1Price` and `ask1Size` as `""` (USDTBRL), read as no bid and no ask.
+  **An unknown symbol is `retCode 10001` "Not supported symbols"** (here a parameter error), and so
+  are a wrong or missing `category` ("Illegal category").
+* A symbol is case-sensitive in the market list as sent (`btcusdt` is answered, `BTC-USDT` is not).
+* **A private GET with a key Bybit does not know is HTTP 401 with an empty body** (`wallet-balance`,
+  `order/realtime`, also with no headers, a bad signature or an old timestamp; the key is read
+  first). `GET /v5/user/query-api` and every **POST** answer HTTP 200 with
+  `{"retCode":10003,"retMsg":"API key is invalid."}`; a POST with no key headers is 200 with
+  `10001` "apiKey is missing". `HttpClient` maps the 401 to an authentication error and the adapter
+  maps the code to one, so both are the same to the user.
+* WebSocket (`stream-testnet.bybit.com/v5/private`): a heartbeat is answered
+  `{"op":"pong","args":["<ms>"],"conn_id":...}` before login (on the **public** socket
+  `{"success":true,"ret_msg":"pong","op":"ping"}`); a login with an unknown key is
+  `{"success":false,"ret_msg":"API key is invalid.","op":"auth"}` and **the socket stays open**
+  (the stream closes it and backs off); a subscription before login is
+  `{"success":false,"ret_msg":"Request not authorized","op":"subscribe"}`; an unknown topic names
+  itself in `ret_msg` (so `order.spot` **is** a real topic, as it answers "not authorized" and not
+  "does not exist"); an unknown op or text that is not JSON is `Params Error`.
+
+Still documentation only: everything a valid key reads or writes (wallet fields, order and
+execution rows, `openOnly`, the hidden statuses, conditional orders, amend, the order push), and the
+HTTP status of `10002`, `10004`, `10005` and `10006`.
+
+## Compared with other clients
+
+Read on 2026-12-22, never run: pybit, the official `api-usage-examples`, `bybit-rust-api`, ccxt
+(with its WebSocket), Hummingbot's connector.
+
+| Point | Ours | Theirs | Verdict |
+| --- | --- | --- | --- |
+| Signed text | `timestamp+key+recvWindow+(query \| JSON body)` | the same everywhere | same |
+| GET query signed | the exact text sent, percent-encoded | pybit and ccxt sign and send the raw `k=v&..` (no encoding), the Rust SDK form-encodes both | ours is right: signed text and sent text are one string, so key order does not matter |
+| `X-BAPI-SIGN-TYPE: 2` header | not sent | all of Bybit's demos send it; ccxt and Hummingbot do not | not in the v5 guide; omitted |
+| `recv_window` | 5000 with a measured clock offset | 5000 (pybit, Rust SDK), 50000 (Hummingbot), pybit widens on `10002` | ours is fine: the offset is measured |
+| `nextPageCursor` | decoded once, then encoded once | pybit and ccxt send Bybit's text as it came; the Rust SDK double-encodes | **fixed**: Bybit hands the cursor out percent-encoded (`%3A`, `%2C` in its own examples), so a client that encodes again sends `%253A`; ours decodes first |
+| `10018` | rate limit | ccxt: rate limit | **fixed** (was an unknown code on a read) |
+| `33004` | authentication (key expired) | ccxt, Hummingbot: authentication | **fixed** |
+| `10020` | refusal (not a unified account) | ccxt: permission denied | **fixed** |
+| Unknown symbol, market list | empty list, "not offered" | n/a | ours matches the live answer; the old comment ("a parameter error") was wrong and is gone |
+| Order status map | same as ccxt, `PartiallyFilledCanceled` is Cancelled | ccxt: closed; Hummingbot: cancelled | same |
+| Closed and cancelled lists | `orderStatus` sent for the hidden statuses | ccxt: `orderStatus: Cancelled` / `Filled` | same idea |
+| Cancel of a trigger order | `orderFilter: StopOrder` / `tpslOrder` read first | ccxt: `orderFilter: StopOrder` for a trigger | same |
+| Available balance (unified) | `availableToWithdraw`, else wallet minus locked only if no margin and no borrow, else 0 | ccxt: `availableToWithdraw` else `free`, used = `locked` + margins | ours is stricter, on purpose (never overstate funds) |
+| WebSocket login | `{"op":"auth","args":[key, expires, sig]}`, sig of `GET/realtime<expires>`, expires 10 s ahead | the same (pybit, Rust SDK, Bybit's demo) | same |
+| WebSocket topic | `order.spot` | `order` (all categories) in pybit's and ccxt's examples; Hummingbot `order` | both exist; ours is narrower and accepted live |
+| Heartbeat | `{"op":"ping"}` | pybit 20 s, Bybit's demo 15 s, ccxt 18 s; the pong is recognised as `ret_msg:"pong"` or `op:"pong"` | ours answers to both shapes |
+| Login success | `success:true` | ccxt also takes `retCode == 0` | ours: both are accepted (a reply with a `retCode` is read by it) |
+| Retries | writes never, reads once after a fixed 1 s on rate limit | pybit retries `10002`, `10006`, `30034`... after waiting for `X-Bapi-Limit-Reset-Timestamp` | ours does not read the header; the fixed wait is the cost |
+
+## What a testnet key would add
+
+A **Read-Write testnet key** (made on `testnet.bybit.com`, its own sign-up; give it Spot Trade and
+nothing else) and the test coins its faucet gives would let `examples/bybit_testnet.rs` settle the
+inferred list above. It is not run by anything; it refuses every host but the testnet's (fixed in
+`src/bybit/testnet.rs`, behind the `testing` feature):
+
+```text
+DEGENVIEW_BYBIT_TESTNET_KEY=... DEGENVIEW_BYBIT_TESTNET_SECRET=... \
+    cargo run --example bybit_testnet --features testing,bybit
+```
+
+It reports one line for each, naming what Bybit answered:
+
+1. a wrong secret: the HTTP status and code of `10004`;
+2. the key: `uta` and `permissions` of `query-api` (are `SpotTrade` and `Wallet` as assumed?);
+3. the wallet rows: whether a unified wallet states `availableToWithdraw`, `totalInitialMargin`,
+   `borrowAmount`;
+4. the market's rules, quote and fee rates, open orders, history of every status and of Cancelled
+   alone, fills, a client id that does not exist (the list shapes with real rows, `nextPageCursor`);
+5. a **post-only limit buy at half the best bid**: preview, place, read back, found by client id,
+   in the open list, and its push on `order.spot` (the order stream's login and message shapes);
+6. an amend of its price (`/v5/order/amend`: native, same id);
+7. the cancel, the order afterwards as `Cancelled` (via `order/realtime`), in the history **only**
+   because `orderStatus=Cancelled` is asked, and found by client id; a second cancel is `NotFound`;
+8. whatever is left is cancelled at the end.
+
+What it cannot cover: conditional and TP/SL orders (the cancel routes by `orderFilter`), a rate
+limit, the hidden statuses older than 24 hours, a key with Withdrawal ticked, and mainnet-only rules.
 
 ## Not done
 
