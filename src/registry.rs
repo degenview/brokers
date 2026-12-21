@@ -23,6 +23,8 @@ pub fn all() -> Vec<&'static dyn Broker> {
         &crate::robinhood::Robinhood,
         #[cfg(feature = "bitpanda")]
         &crate::bitpanda::Bitpanda,
+        #[cfg(feature = "bybit")]
+        &crate::bybit::Bybit,
         #[cfg(feature = "alpaca")]
         &crate::alpaca::Alpaca,
         #[cfg(feature = "alpaca")]

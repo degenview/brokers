@@ -17,6 +17,7 @@
 //!   Trading API; its account is polled, as it has no stream.
 //! * `bitpanda` (feature `bitpanda`): Bitpanda Fusion spot, over its REST API; its account is
 //!   polled, as it has no stream.
+//! * `bybit` (feature `bybit`): Bybit spot, over its v5 REST API and private WebSocket.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -43,6 +44,8 @@ pub mod binance;
 pub mod bitpanda;
 #[cfg(feature = "bitvavo")]
 pub mod bitvavo;
+#[cfg(feature = "bybit")]
+pub mod bybit;
 #[cfg(feature = "coinbase")]
 pub mod coinbase;
 #[cfg(feature = "kraken")]
@@ -95,6 +98,7 @@ mod guard_tests {
                             || name == "bitvavo"
                             || name == "robinhood"
                             || name == "bitpanda"
+                            || name == "bybit"
                     })
                 {
                     continue;
@@ -134,6 +138,7 @@ mod guard_tests {
                 "bitvavo",
                 "robinhood",
                 "bitpanda",
+                "bybit",
             ] {
                 assert!(
                     !lower.contains(name),
