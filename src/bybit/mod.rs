@@ -118,6 +118,18 @@ mod tests {
 }
 
 #[cfg(test)]
+mod account_tests;
+
+#[cfg(test)]
+mod orders_tests;
+
+#[cfg(test)]
+mod stream_tests;
+
+#[cfg(test)]
+mod leak_tests;
+
+#[cfg(test)]
 mod conformance_tests {
     use super::fake::BybitExchange;
     use crate::testing::conformance::run_all;
