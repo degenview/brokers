@@ -46,11 +46,33 @@ pub struct FakeOrder {
     pub executed: String,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// `Stop` (a spot conditional order), `tpslOrder` (a spot TP/SL order) or empty (ordinary).
+    pub stop_type: String,
 }
 
 impl FakeOrder {
     fn is_open(&self) -> bool {
-        matches!(self.status.as_str(), "New" | "PartiallyFilled")
+        matches!(
+            self.status.as_str(),
+            "New" | "PartiallyFilled" | "Untriggered"
+        )
+    }
+
+    /// The `orderFilter` a cancel must carry to reach this order, as Bybit looks for orders.
+    fn cancel_filter(&self) -> &'static str {
+        match self.stop_type.as_str() {
+            "" => "Order",
+            "tpslOrder" => "tpslOrder",
+            _ => "StopOrder",
+        }
+    }
+
+    /// Whether Bybit keeps the order out of a unified account's plain order history.
+    fn hidden_from_history(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "Cancelled" | "Rejected" | "Deactivated"
+        )
     }
 }
 
@@ -95,6 +117,14 @@ pub struct State {
     /// conformance suite drives the connection with a clock it moves by hand, which Bybit's own
     /// clock does not follow.
     pub enforce_window: bool,
+    /// The account has positions or orders that use margin (a unified account's initial margin is
+    /// not zero).
+    pub margin_in_use: bool,
+    /// The unified wallet states `availableToWithdraw` (the balance less what orders lock and less
+    /// a reserve of 10% of it); off, it leaves the field empty.
+    pub reports_withdrawable: bool,
+    /// Answer these paths (`/v5/order/history`...) with a success that carries no `list` at all.
+    pub omit_lists: Vec<String>,
     /// Fees are paid in this coin.
     pub fee_currency: String,
     /// Every request, as `METHOD path`.
@@ -121,6 +151,9 @@ impl Default for State {
             cancel_refused: false,
             clock_skew_ms: 0,
             enforce_window: false,
+            margin_in_use: false,
+            reports_withdrawable: false,
+            omit_lists: Vec::new(),
             fee_currency: "BTC".to_owned(),
             requests_seen: Vec::new(),
             timestamps_seen: Vec::new(),
@@ -150,7 +183,8 @@ fn order_json(order: &FakeOrder) -> Value {
         "leavesQty": (order.quantity.parse::<Decimal>().unwrap_or_default() - executed).to_string(),
         "leavesValue": "0", "cumExecQty": order.executed, "cumExecValue": value,
         "cumExecFee": "0", "timeInForce": order.tif, "orderType": order.kind,
-        "stopOrderType": "", "orderIv": "", "marketUnit": "", "triggerPrice": "0.00",
+        "stopOrderType": order.stop_type, "orderIv": "", "marketUnit": "",
+        "triggerPrice": if order.stop_type.is_empty() { "0.00" } else { "85000.00" },
         "takeProfit": "", "stopLoss": "", "createdTime": order.created_ms.to_string(),
         "updatedTime": order.updated_ms.to_string()
     })
@@ -241,6 +275,32 @@ impl FakeBybit {
                 state.trades.push(trade);
             }
         });
+    }
+
+    /// Puts an order that waits for its trigger on the exchange (`Stop`, a spot conditional order,
+    /// or `tpslOrder`, a spot TP/SL order). Returns its id.
+    pub fn add_conditional(&self, stop_type: &str) -> String {
+        self.with_state(|state| {
+            state.next_id += 1;
+            let now = SystemClock.now_ms();
+            let id = state.next_id;
+            state.orders.push(FakeOrder {
+                id,
+                symbol: MARKET.to_owned(),
+                link_id: String::new(),
+                side: "Sell".to_owned(),
+                kind: "Limit".to_owned(),
+                tif: "GTC".to_owned(),
+                price: "95000.00".to_owned(),
+                quantity: "0.001".to_owned(),
+                status: "Untriggered".to_owned(),
+                executed: "0".to_owned(),
+                created_ms: now,
+                updated_ms: now,
+                stop_type: stop_type.to_owned(),
+            });
+            super::mapping::compound_id(MARKET, &id.to_string())
+        })
     }
 
     pub fn posts_to_create(&self) -> usize {
@@ -382,14 +442,27 @@ fn wallet_json(state: &State, account_type: &str) -> Value {
         })
         .sum();
     let mut usdt = json!({"coin": "USDT", "walletBalance": "10000", "locked": held.to_string(),
-        "equity": "10000", "availableToWithdraw": ""});
+        "equity": "10000", "availableToWithdraw": "", "borrowAmount": "0.0"});
     let mut btc = json!({"coin": "BTC", "walletBalance": "0.6", "locked": "0.1",
-        "equity": "0.6", "availableToWithdraw": ""});
+        "equity": "0.6", "availableToWithdraw": "", "borrowAmount": "0.0"});
     if account_type == "SPOT" {
         usdt["free"] = json!((Decimal::from(10_000) - held).to_string());
         btc["free"] = json!("0.5");
+    } else if state.reports_withdrawable {
+        // What nothing uses: the balance less the orders' share, less a tenth of it in reserve.
+        let reserve = |free: Decimal| (free * Decimal::new(9, 1)).round_dp(8).to_string();
+        usdt["availableToWithdraw"] = json!(reserve(Decimal::from(10_000) - held));
+        btc["availableToWithdraw"] = json!(reserve(Decimal::new(5, 1)));
     }
-    json!({"list": [{"accountType": account_type, "coin": [usdt, btc]}]})
+    let margin = if state.classic {
+        ""
+    } else if state.margin_in_use {
+        "250.5"
+    } else {
+        "0"
+    };
+    json!({"list": [{"accountType": account_type, "totalInitialMargin": margin,
+        "coin": [usdt, btc]}]})
 }
 
 fn page_of(items: &[Value], query: &HashMap<String, String>, most: usize) -> Value {
@@ -432,6 +505,9 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
     let is_write = method == "POST";
     if is_write && let Some(status) = state.status_for_next_write.take() {
         return Reply::json(status, "");
+    }
+    if method == "GET" && state.omit_lists.iter().any(|omitted| omitted == path) {
+        return success(&json!({"category": "spot"}));
     }
     let body: Value = if is_write {
         serde_json::from_str(&request.body).unwrap_or(Value::Null)
@@ -482,11 +558,14 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             let number = body["orderId"].as_str().and_then(|n| n.parse::<i64>().ok());
             let symbol = body["symbol"].as_str().unwrap_or_default().to_owned();
             let link = body["orderLinkId"].as_str().map(str::to_owned);
+            // Bybit looks for an ordinary order unless the request names another kind.
+            let wanted = body["orderFilter"].as_str().unwrap_or("Order").to_owned();
             let cancelled = (!state.cancel_refused)
                 .then(|| {
                     state.orders.iter_mut().find(|o| {
                         o.symbol == symbol
                             && o.is_open()
+                            && o.cancel_filter() == wanted
                             && (number == Some(o.id) || link.as_deref() == Some(o.link_id.as_str()))
                     })
                 })
@@ -502,11 +581,19 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
         }
         ("POST", "/v5/order/amend") => amend(state, &body),
         ("GET", "/v5/order/realtime") => {
-            let with_closed = query.get("openOnly").is_some_and(|v| v == "1");
+            // `openOnly=1` lists the recently closed orders, not the open ones (the documentation
+            // does not say whether it adds them; the adapter reads both lists either way).
+            let closed = query.get("openOnly").is_some_and(|v| v == "1");
+            let classic = state.classic;
             let mut items: Vec<&FakeOrder> = state
                 .orders
                 .iter()
-                .filter(|o| matches_filters(o, &query) && (with_closed || o.is_open()))
+                .filter(|o| {
+                    matches_filters(o, &query)
+                        && o.is_open() != closed
+                        // A classic account's spot list holds ordinary orders by default.
+                        && !(classic && !o.stop_type.is_empty())
+                })
                 .collect();
             items.sort_by_key(|o| std::cmp::Reverse(o.id));
             let items: Vec<Value> = items.into_iter().map(order_json).collect();
@@ -521,11 +608,23 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
                 .get("endTime")
                 .and_then(|t| t.parse().ok())
                 .unwrap_or(i64::MAX);
+            let status = query.get("orderStatus").cloned();
+            let classic = state.classic;
             let mut items: Vec<&FakeOrder> = state
                 .orders
                 .iter()
                 .filter(|o| {
-                    matches_filters(o, &query) && o.created_ms >= from && o.created_ms <= to
+                    matches_filters(o, &query)
+                        && o.created_ms >= from
+                        && o.created_ms <= to
+                        && !o.is_open()
+                        && match (&status, classic) {
+                            // Classic spot has no `orderStatus` and keeps every closed order.
+                            (_, true) => true,
+                            (Some(status), false) => &o.status == status,
+                            // A unified account's plain history leaves these out.
+                            (None, false) => !o.hidden_from_history(),
+                        }
                 })
                 .collect();
             items.sort_by_key(|o| std::cmp::Reverse(o.id));
@@ -622,6 +721,7 @@ fn create(state: &mut State, body: &Value) -> Reply {
         executed: "0".to_owned(),
         created_ms: now,
         updated_ms: now,
+        stop_type: String::new(),
     };
     let reply = json!({"orderId": order.id.to_string(), "orderLinkId": order.link_id});
     state.orders.push(order);

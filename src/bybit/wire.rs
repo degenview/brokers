@@ -1,7 +1,11 @@
 //! Bybit JSON shapes (the v5 API documents, bybit-exchange/docs, read 2026-12-21; the public
-//! market answers were also read from the live service). Every field is optional on our side: a
-//! missing field never fails a whole page, and numbers arrive as strings and are parsed with
-//! [`parse_decimal`] at the edge.
+//! market answers were also read from the live service). Every field of a row is optional on our
+//! side: a missing field never fails a whole page, and numbers arrive as strings and are parsed
+//! with [`parse_decimal`] at the edge.
+//!
+//! The `list` of a list answer is the one thing that is **not** optional. A reply that has no
+//! `list` is not an empty list, it is a reply that said nothing; reading it as "no orders" would let
+//! a lookup that failed pass for proof that an order does not exist.
 
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -62,8 +66,8 @@ pub struct KeyPermissions {
     pub wallet: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WalletList {
     pub list: Vec<WalletAccount>,
 }
@@ -71,6 +75,9 @@ pub struct WalletList {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WalletAccount {
+    /// The initial margin all the account's positions and orders use, in USD. Empty for a classic
+    /// account.
+    pub total_initial_margin: String,
     pub coin: Vec<CoinDto>,
 }
 
@@ -83,12 +90,18 @@ pub struct CoinDto {
     pub locked: String,
     /// Available balance: only a classic account's spot wallet states it.
     pub free: String,
+    /// What can be withdrawn of the coin: Bybit's own figure of what nothing else uses. It may be
+    /// empty on a unified account.
+    pub available_to_withdraw: String,
+    /// What is borrowed of the coin.
+    pub borrow_amount: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InstrumentList {
     pub list: Vec<InstrumentDto>,
+    #[serde(default)]
     pub next_page_cursor: String,
 }
 
@@ -123,8 +136,8 @@ pub struct PriceFilter {
     pub tick_size: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TickerList {
     pub list: Vec<TickerDto>,
 }
@@ -141,10 +154,11 @@ pub struct TickerDto {
     pub last_price: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrderList {
     pub list: Vec<OrderDto>,
+    #[serde(default)]
     pub next_page_cursor: String,
 }
 
@@ -175,10 +189,11 @@ pub struct OrderDto {
     pub updated_time: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExecutionList {
     pub list: Vec<ExecutionDto>,
+    #[serde(default)]
     pub next_page_cursor: String,
 }
 
@@ -198,8 +213,8 @@ pub struct ExecutionDto {
     pub is_maker: bool,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FeeList {
     pub list: Vec<FeeDto>,
 }
@@ -241,6 +256,28 @@ mod tests {
                 .unwrap();
         assert_eq!(order.order_id, "7");
         assert_eq!(order.cum_exec_qty, "");
+    }
+
+    #[test]
+    fn an_answer_without_its_list_is_not_an_empty_one() {
+        fn refused<T: serde::de::DeserializeOwned>() {
+            for text in [
+                r#"{}"#,
+                r#"{"nextPageCursor":""}"#,
+                r#"{"list":null}"#,
+                r#"{"list":{}}"#,
+            ] {
+                assert!(serde_json::from_str::<T>(text).is_err(), "{text}");
+            }
+            // The list may be empty, and Bybit's cursor may be left out.
+            assert!(serde_json::from_str::<T>(r#"{"list":[]}"#).is_ok());
+        }
+        refused::<OrderList>();
+        refused::<ExecutionList>();
+        refused::<InstrumentList>();
+        refused::<TickerList>();
+        refused::<FeeList>();
+        refused::<WalletList>();
     }
 
     #[test]

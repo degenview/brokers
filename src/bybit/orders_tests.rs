@@ -218,7 +218,8 @@ fn a_lost_order_is_found_by_its_id_in_any_market_or_in_the_one_it_was_sent_to() 
             .unwrap()
             .is_none()
     );
-    // Not found only after the live list and the history were both read.
+    // Not found only after every list was read: the open orders, the recently closed ones, the
+    // history, and the three statuses the history keeps back unless asked.
     let before = fake.server.request_count();
     assert!(
         connection
@@ -233,7 +234,31 @@ fn a_lost_order_is_found_by_its_id_in_any_market_or_in_the_one_it_was_sent_to() 
         .skip(before)
         .map(|r| r.path().to_owned())
         .collect();
-    assert_eq!(paths, ["/v5/order/realtime", "/v5/order/history"]);
+    assert_eq!(
+        paths,
+        [
+            "/v5/order/realtime",
+            "/v5/order/realtime",
+            "/v5/order/history",
+            "/v5/order/history",
+            "/v5/order/history",
+            "/v5/order/history"
+        ]
+    );
+    let queries: Vec<String> = fake
+        .server
+        .requests()
+        .into_iter()
+        .skip(before)
+        .map(|r| r.query().to_owned())
+        .collect();
+    assert!(queries[1].contains("openOnly=1"), "{queries:?}");
+    for (query, status) in queries[3..]
+        .iter()
+        .zip(["Cancelled", "Rejected", "Deactivated"])
+    {
+        assert!(query.contains(&format!("orderStatus={status}")), "{query}");
+    }
     // A closed order is still found (by the history, or the live list's recent closed orders).
     fake.set_order(found.id.as_str(), "FILLED", "0.001");
     assert_eq!(
@@ -507,11 +532,12 @@ fn open_orders_are_read_to_the_end_page_by_page() {
 fn history_is_filtered_paged_and_kept_inside_the_week_bybit_answers() {
     let fake = FakeBybit::start();
     let connection = connect(&fake);
+    // Four filled and three cancelled orders: a unified account's plain history holds the filled
+    // ones only, so a history that is not asked for the others would show four.
     for n in 0..7 {
         let id = place(connection.as_ref(), &format!("h-{n}"));
-        if n % 2 == 0 {
-            fake.set_order(id.as_str(), "FILLED", "0.001");
-        }
+        let status = if n % 2 == 0 { "FILLED" } else { "CANCELLED" };
+        fake.set_order(id.as_str(), status, if n % 2 == 0 { "0.001" } else { "0" });
     }
     let first = connection
         .order_history(
@@ -523,6 +549,21 @@ fn history_is_filtered_paged_and_kept_inside_the_week_bybit_answers() {
         )
         .unwrap();
     assert_eq!(first.items.len(), 4);
+    // Newest first across the lists, though the order of the orders' ends alternates.
+    let number = |order: &LiveOrder| {
+        order
+            .id
+            .as_str()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()
+    };
+    assert_eq!(
+        first.items.iter().map(number).collect::<Vec<_>>(),
+        [7, 6, 5, 4]
+    );
     let cursor = first.next_cursor.clone().expect("another page");
     let second = connection
         .order_history(
@@ -533,7 +574,10 @@ fn history_is_filtered_paged_and_kept_inside_the_week_bybit_answers() {
             Some(&cursor),
         )
         .unwrap();
-    assert_eq!(second.items.len(), 3);
+    assert_eq!(
+        second.items.iter().map(number).collect::<Vec<_>>(),
+        [3, 2, 1]
+    );
     assert_eq!(second.next_cursor, None);
 
     let filled = connection
@@ -674,4 +718,348 @@ fn a_read_of_an_order_that_is_not_there_is_not_found() {
             "{id}"
         );
     }
+}
+
+// ---- An answer without its list says nothing ----------------------------------------------------
+
+#[test]
+fn an_answer_without_its_list_never_passes_for_an_order_that_is_not_there() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    let id = place(connection.as_ref(), "is-there");
+    let absent = ClientOrderId::new("never-sent");
+    let product = ProductId::new("BTCUSDT");
+    // Bybit answers 200 for the lookups, in one list or in all of them, with no `result.list`. An
+    // order that is not there is then not "not found": nothing was read.
+    for omitted in [
+        vec!["/v5/order/realtime", "/v5/order/history"],
+        vec!["/v5/order/history"],
+        vec!["/v5/order/realtime"],
+    ] {
+        fake.with_state(|s| s.omit_lists = omitted.iter().map(|p| (*p).to_owned()).collect());
+        let error = connection.find_by_client_id(&absent, 0).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{omitted:?}: {error:?}");
+        assert_eq!(
+            connection
+                .find_submission(&absent, &product, 0)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            connection
+                .order(&OrderId::new("BTCUSDT:999"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid,
+            "an unreadable list is not NotFound"
+        );
+    }
+    // Lists that are read still find what they hold.
+    fake.with_state(|s| s.omit_lists = vec!["/v5/order/history".to_owned()]);
+    assert!(
+        connection
+            .find_by_client_id(&ClientOrderId::new("is-there"), 0)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(connection.order(&id).unwrap().id, id);
+    // The list reads of the account fail the same way instead of showing an empty account.
+    fake.with_state(|s| {
+        s.omit_lists = [
+            "/v5/order/realtime",
+            "/v5/order/history",
+            "/v5/execution/list",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+    });
+    assert_eq!(
+        connection.open_orders().unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        connection
+            .order_history(&HistoryFilter::default(), None)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        connection
+            .fills(&FillFilter::default(), None)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    // The same lookups, answered properly, do say "not there".
+    fake.with_state(|s| s.omit_lists.clear());
+    assert!(connection.find_by_client_id(&absent, 0).unwrap().is_none());
+    assert_eq!(
+        connection
+            .order(&OrderId::new("BTCUSDT:999"))
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn an_unconfirmed_order_stays_in_the_journal_while_lookups_come_back_without_lists() {
+    use crate::model::pending::{MemoryJournal, PendingJournal, PendingSubmission};
+    use crate::model::types::AccountId;
+    use crate::submit::{Reconciled, SETTLE_MS, reconcile};
+
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    let broker = Bybit.descriptor().id;
+    let journal = MemoryJournal::new();
+    let entry = PendingSubmission {
+        broker,
+        account: AccountId::new(super::fake::UID.to_string()),
+        client_id: ClientOrderId::new("never-listed"),
+        draft: limit(Side::Buy, "90000.00", "0.001"),
+        created_ms: 0,
+    };
+    journal.record(&entry).unwrap();
+    let late = SETTLE_MS * 2;
+    // Bybit answers 200 for both lookups, with no `result.list`.
+    fake.with_state(|s| {
+        s.omit_lists = vec![
+            "/v5/order/realtime".to_owned(),
+            "/v5/order/history".to_owned(),
+        ];
+    });
+    let error = reconcile(connection.as_ref(), &journal, &entry, late).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+    assert_eq!(
+        journal.unresolved(broker).unwrap().len(),
+        1,
+        "not settled as not placed"
+    );
+    // Properly answered, the same lookups settle it.
+    fake.with_state(|s| s.omit_lists.clear());
+    assert!(matches!(
+        reconcile(connection.as_ref(), &journal, &entry, late).unwrap(),
+        Reconciled::NotPlaced
+    ));
+    assert!(journal.unresolved(broker).unwrap().is_empty());
+}
+
+// ---- Conditional orders ---------------------------------------------------------------------
+
+fn cancel_bodies(fake: &FakeBybit) -> Vec<serde_json::Value> {
+    bodies(fake, "/v5/order/cancel")
+}
+
+#[test]
+fn a_conditional_order_is_cancelled_under_its_own_kind_of_order() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    let stop = OrderId::new(fake.add_conditional("Stop"));
+    let tpsl = OrderId::new(fake.add_conditional("tpslOrder"));
+    let ordinary = place(connection.as_ref(), "plain");
+
+    // They are all listed as open orders, the conditional ones as orders of another kind.
+    let open = connection.open_orders().unwrap();
+    assert_eq!(open.len(), 3);
+    assert_eq!(
+        open.iter().find(|o| o.id == stop).unwrap().order_type,
+        OrderType::Other
+    );
+
+    let results = connection
+        .cancel(&[stop.clone(), tpsl.clone(), ordinary.clone()])
+        .unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| r.outcome == CancelOutcome::Requested),
+        "{results:?}"
+    );
+    assert_eq!(
+        cancel_bodies(&fake),
+        [
+            serde_json::json!({"category": "spot", "symbol": "BTCUSDT", "orderId": "1",
+                "orderFilter": "StopOrder"}),
+            serde_json::json!({"category": "spot", "symbol": "BTCUSDT", "orderId": "2",
+                "orderFilter": "tpslOrder"}),
+            // An ordinary order is cancelled as before.
+            serde_json::json!({"category": "spot", "symbol": "BTCUSDT", "orderId": "3"}),
+        ]
+    );
+    assert!(
+        connection.open_orders().unwrap().is_empty(),
+        "none left live"
+    );
+}
+
+#[test]
+fn a_kind_of_order_with_no_cancel_filter_is_refused_before_anything_is_sent() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    let oco = OrderId::new(fake.add_conditional("OcoOrder"));
+    let results = connection.cancel(std::slice::from_ref(&oco)).unwrap();
+    let CancelOutcome::Rejected(text) = &results[0].outcome else {
+        panic!("{results:?}");
+    };
+    assert!(
+        text.contains("OcoOrder") && text.contains("Bybit"),
+        "{text}"
+    );
+    assert!(cancel_bodies(&fake).is_empty(), "no cancel was sent");
+}
+
+#[test]
+fn a_cancel_that_cannot_find_out_what_the_order_is_sends_nothing() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    let stop = OrderId::new(fake.add_conditional("Stop"));
+    fake.with_state(|s| s.omit_lists = vec!["/v5/order/realtime".to_owned()]);
+    assert!(connection.cancel(std::slice::from_ref(&stop)).is_err());
+    assert!(cancel_bodies(&fake).is_empty());
+}
+
+// ---- History -----------------------------------------------------------------------------------
+
+fn history_requests(fake: &FakeBybit) -> Vec<String> {
+    fake.server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path() == "/v5/order/history")
+        .map(|r| r.query().to_owned())
+        .collect()
+}
+
+/// Nine orders that ended in the four ways a unified account's history keeps apart.
+fn ended_orders(fake: &FakeBybit, connection: &dyn Connection) -> Vec<String> {
+    let statuses = ["Filled", "Cancelled", "Rejected", "Deactivated"];
+    (0..9)
+        .map(|n| {
+            let id = place(connection, &format!("e-{n}"));
+            let number: i64 = id.as_str().rsplit(':').next().unwrap().parse().unwrap();
+            fake.with_state(|s| {
+                let order = s.orders.iter_mut().find(|o| o.id == number).unwrap();
+                order.status = statuses[n % 4].to_owned();
+            });
+            id.as_str().to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn history_holds_the_orders_bybit_keeps_back_and_pages_through_them_in_order() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    let ids = ended_orders(&fake, connection.as_ref());
+    // Plain history alone leaves out all but the filled ones, as Bybit's does.
+    let plain_only = fake.server.request_count();
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = connection
+            .order_history(
+                &HistoryFilter {
+                    limit: 2,
+                    ..HistoryFilter::default()
+                },
+                cursor.as_deref(),
+            )
+            .unwrap();
+        assert!(page.items.len() <= 2);
+        seen.extend(page.items.iter().map(|o| o.id.as_str().to_owned()));
+        pages += 1;
+        assert!(pages < 20, "the pages end");
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let mut expected = ids.clone();
+    expected.reverse();
+    assert_eq!(seen, expected, "every order once, newest first");
+    let queries = history_requests(&fake);
+    assert!(queries.len() > 4 && plain_only > 0);
+    for status in ["Cancelled", "Rejected", "Deactivated"] {
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains(&format!("orderStatus={status}"))),
+            "{status} was asked for: {queries:?}"
+        );
+    }
+    assert!(
+        queries.iter().any(|q| !q.contains("orderStatus")),
+        "the plain history was read too: {queries:?}"
+    );
+}
+
+#[test]
+fn history_asks_only_for_the_statuses_it_is_filtered_by() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    ended_orders(&fake, connection.as_ref());
+    let ask = |statuses: Vec<OrderStatus>| {
+        let before = history_requests(&fake).len();
+        let page = connection
+            .order_history(
+                &HistoryFilter {
+                    statuses,
+                    limit: 50,
+                    ..HistoryFilter::default()
+                },
+                None,
+            )
+            .unwrap();
+        (page, history_requests(&fake)[before..].to_vec())
+    };
+    // Cancelled: the cancelled and the deactivated ones, and the plain list for the orders that
+    // were partly filled before they were cancelled.
+    let (page, queries) = ask(vec![OrderStatus::Cancelled]);
+    assert_eq!(page.items.len(), 4, "two cancelled, two deactivated");
+    assert!(
+        page.items
+            .iter()
+            .all(|o| o.status == OrderStatus::Cancelled)
+    );
+    assert_eq!(queries.len(), 3, "{queries:?}");
+    assert!(!queries.iter().any(|q| q.contains("Rejected")));
+    // Failed: Bybit's `Rejected`, and nothing else.
+    let (page, queries) = ask(vec![OrderStatus::Failed]);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(queries.len(), 1);
+    assert!(queries[0].contains("orderStatus=Rejected"), "{queries:?}");
+    // Filled: the plain list alone.
+    let (page, queries) = ask(vec![OrderStatus::Filled]);
+    assert_eq!(page.items.len(), 3);
+    assert_eq!(queries.len(), 1);
+    assert!(!queries[0].contains("orderStatus"), "{queries:?}");
+}
+
+#[test]
+fn a_cursor_of_another_list_is_refused_not_guessed_at() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    let error = connection
+        .order_history(&HistoryFilter::default(), Some("page:2"))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+}
+
+#[test]
+fn a_classic_accounts_history_is_read_whole_and_never_asked_by_status() {
+    let fake = FakeBybit::start();
+    fake.with_state(|s| s.classic = true);
+    let connection = connect(&fake);
+    let id = place(connection.as_ref(), "classic");
+    fake.set_order(id.as_str(), "CANCELLED", "0");
+    let page = connection
+        .order_history(&HistoryFilter::default(), None)
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].status, OrderStatus::Cancelled);
+    let queries = history_requests(&fake);
+    assert_eq!(queries.len(), 1);
+    assert!(!queries[0].contains("orderStatus"), "{queries:?}");
 }

@@ -8,7 +8,8 @@
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::connection::{BybitConnection, Rates, decode};
+use super::connection::{BybitConnection, Rates, decode, unreadable};
+use super::history::{Cursor, Fetched, handed_out, key_of, merge};
 use super::mapping::{client_id_is_valid, compound_id, fill_from, live_order, order_body};
 use super::wire::{AckDto, ExecutionList, OrderDto, OrderList, parse_ms};
 use crate::adapter::Connection;
@@ -37,6 +38,116 @@ const MAX_OPEN_PAGES: usize = 20;
 const MAX_SEARCH_PAGES: usize = 20;
 /// How far before an order's own time a lookup by client id starts, in milliseconds.
 const LOOKBACK_MS: i64 = 120_000;
+/// How many empty pages of one history list are stepped over before it is called read.
+const MAX_EMPTY_PAGES: usize = 5;
+/// The statuses a unified account's order history leaves out unless the request names them
+/// (Bybit's order history, read 2026-12-22). Each is asked for on its own.
+const HIDDEN_STATUSES: [&str; 3] = ["Cancelled", "Rejected", "Deactivated"];
+
+/// One of the lists Bybit keeps orders in, and what a request adds to select it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Source {
+    path: &'static str,
+    param: Option<(&'static str, &'static str)>,
+}
+
+impl Source {
+    /// The orders that may still trade.
+    const OPEN: Self = Self {
+        path: "/v5/order/realtime",
+        param: None,
+    };
+    /// The few hundred orders that closed most recently.
+    const RECENT: Self = Self {
+        path: "/v5/order/realtime",
+        param: Some(("openOnly", "1")),
+    };
+    /// Closed orders: on a unified account all but the three [`HIDDEN_STATUSES`].
+    const CLOSED: Self = Self {
+        path: "/v5/order/history",
+        param: None,
+    };
+
+    /// The closed orders of one status that history hides unless asked.
+    const fn hidden(status: &'static str) -> Self {
+        Self {
+            path: "/v5/order/history",
+            param: Some(("orderStatus", status)),
+        }
+    }
+
+    /// Every list that can hold an order, whatever became of it. A classic account's lists have
+    /// no `openOnly` and no hidden statuses: its history keeps everything closed.
+    fn all(unified: bool) -> Vec<Self> {
+        let mut sources = vec![Self::OPEN];
+        if unified {
+            sources.push(Self::RECENT);
+        }
+        sources.push(Self::CLOSED);
+        if unified {
+            sources.extend(HIDDEN_STATUSES.map(Self::hidden));
+        }
+        sources
+    }
+}
+
+/// The lists of closed orders a history that wants `statuses` is read from. Plain history holds
+/// `Filled` and the partly filled then cancelled orders (`PartiallyFilledCanceled`), so it is left
+/// out only when nothing but rejected orders are wanted.
+fn history_sources(unified: bool, statuses: &[OrderStatus]) -> Vec<Source> {
+    if !unified {
+        return vec![Source::CLOSED];
+    }
+    let wants = |status: OrderStatus| statuses.is_empty() || statuses.contains(&status);
+    let mut sources = Vec::new();
+    if statuses.is_empty() || statuses.iter().any(|status| *status != OrderStatus::Failed) {
+        sources.push(Source::CLOSED);
+    }
+    if wants(OrderStatus::Cancelled) {
+        sources.push(Source::hidden("Cancelled"));
+        sources.push(Source::hidden("Deactivated"));
+    }
+    if wants(OrderStatus::Failed) {
+        sources.push(Source::hidden("Rejected"));
+    }
+    sources
+}
+
+/// How a cancel must address an order. Bybit cancels what the request's `orderFilter` names, an
+/// ordinary order when it names nothing.
+#[derive(Debug, Eq, PartialEq)]
+enum CancelRoute {
+    Ordinary,
+    Filter(&'static str),
+    /// A kind of order the cancel endpoint documents no filter for.
+    Unsupported(String),
+}
+
+/// The way to cancel an order from an open-orders row. Only an order still waiting for its trigger
+/// is not an ordinary order: once triggered it rests in the book as one.
+fn cancel_route(dto: &OrderDto) -> CancelRoute {
+    if dto.order_status != "Untriggered" {
+        return CancelRoute::Ordinary;
+    }
+    match dto.stop_order_type.as_str() {
+        "Stop" => CancelRoute::Filter("StopOrder"),
+        "tpslOrder" => CancelRoute::Filter("tpslOrder"),
+        other => CancelRoute::Unsupported(format!(
+            "This is a conditional order of a kind ({}) that DegenView cannot cancel. Cancel it on Bybit.",
+            if other.is_empty() { "unnamed" } else { other }
+        )),
+    }
+}
+
+/// The order `matches` picks out of one list's answer. A row that is there but cannot be read is an
+/// error: it may be the very order, so the list is not evidence that the order is absent.
+fn read_row(orders: &[OrderDto], matches: impl Fn(&OrderDto) -> bool) -> Result<Option<LiveOrder>> {
+    orders
+        .iter()
+        .find(|dto| matches(dto))
+        .map(|dto| live_order(dto).ok_or_else(|| unreadable("an order")))
+        .transpose()
+}
 
 /// What an order is expected to come to, from the prices at hand. All of it an estimate: Bybit
 /// states none of it before the order is placed (it has no order-test endpoint).
@@ -242,7 +353,28 @@ impl BybitConnection {
                 "This is not an order that Bybit listed.".to_owned(),
             ));
         };
-        let body = json!({"category": "spot", "symbol": symbol, "orderId": number});
+        // Bybit looks for an order in the kind of list the cancel names, an ordinary order unless
+        // told otherwise, and leaves a conditional order alone when it is not. Which kind this is
+        // is read first; nothing is sent when it cannot be.
+        let open = self.read_orders(
+            Source::OPEN,
+            &[
+                ("category", "spot"),
+                ("symbol", symbol.as_str()),
+                ("orderId", number.as_str()),
+            ],
+        )?;
+        let route = open
+            .0
+            .iter()
+            .find(|dto| dto.order_id == number)
+            .map_or(CancelRoute::Ordinary, cancel_route);
+        let mut body = json!({"category": "spot", "symbol": symbol, "orderId": number});
+        match route {
+            CancelRoute::Ordinary => {}
+            CancelRoute::Filter(filter) => body["orderFilter"] = json!(filter),
+            CancelRoute::Unsupported(text) => return Ok(CancelOutcome::Rejected(text)),
+        }
         match self.api.write("/v5/order/cancel", &body) {
             // Accepted is not cancelled: the order's own state says when it is.
             Ok(_) => Ok(CancelOutcome::Requested),
@@ -272,13 +404,16 @@ impl BybitConnection {
         }
     }
 
-    /// The orders of one answer, and where the next page starts.
+    /// The orders of one answer, and where the next page starts. An answer without its list of
+    /// orders is an error (see [`super::wire`]), never an empty page.
     fn read_orders(
         &self,
-        path: &str,
+        source: Source,
         query: &[(&str, &str)],
     ) -> Result<(Vec<OrderDto>, Option<String>)> {
-        let list: OrderList = decode(self.api.read(path, query)?, "the orders")?;
+        let mut query = query.to_vec();
+        query.extend(source.param);
+        let list: OrderList = decode(self.api.read(source.path, &query)?, "the orders")?;
         let next = cursor_of(&list.next_page_cursor);
         Ok((list.list, next))
     }
@@ -295,19 +430,10 @@ impl BybitConnection {
             ("symbol", symbol.as_str()),
             ("orderId", number.as_str()),
         ];
-        // The live list first (with the recent closed orders it keeps), then the history.
-        for (path, extra) in [
-            ("/v5/order/realtime", Some(("openOnly", "1"))),
-            ("/v5/order/history", None),
-        ] {
-            let mut query = filter.to_vec();
-            query.extend(extra);
-            let (orders, _) = self.read_orders(path, &query)?;
-            if let Some(order) = orders
-                .iter()
-                .filter(|dto| dto.order_id == number)
-                .find_map(live_order)
-            {
+        // Every list an order can be in: the open ones, the recently closed, the history.
+        for source in Source::all(self.unified) {
+            let (orders, _) = self.read_orders(source, &filter)?;
+            if let Some(order) = read_row(&orders, |dto| dto.order_id == number)? {
                 return Ok(order);
             }
         }
@@ -325,7 +451,7 @@ impl BybitConnection {
             if let Some(cursor) = &cursor {
                 query.push(("cursor", cursor));
             }
-            let (page, next) = self.read_orders("/v5/order/realtime", &query)?;
+            let (page, next) = self.read_orders(Source::OPEN, &query)?;
             orders.extend(page.iter().filter_map(live_order));
             match next {
                 Some(next) if !page.is_empty() => cursor = Some(next),
@@ -339,9 +465,11 @@ impl BybitConnection {
         ))
     }
 
-    /// The order placed under `client_id`, in one market or in any: among the open and recent
-    /// orders, else among the history. "No such order" is answered only when both were read to the
-    /// end (or back past the time the order was sent) and neither has it.
+    /// The order placed under `client_id`, in one market or in any: among the open orders, the
+    /// recently closed ones and the history (every list Bybit keeps orders in). "No such order" is
+    /// answered only when every list was read to the end (or back past the time the order was sent)
+    /// and none has it: a list that could not be read, or that came back without its orders, is an
+    /// error, because the order may be in it.
     pub(super) fn do_find(
         &self,
         client_id: &ClientOrderId,
@@ -353,40 +481,39 @@ impl BybitConnection {
             return Ok(None);
         }
         let horizon = since_ms - LOOKBACK_MS;
-        for (path, extra) in [
-            ("/v5/order/realtime", Some(("openOnly", "1"))),
-            ("/v5/order/history", None),
-        ] {
+        for source in Source::all(self.unified) {
             let mut cursor: Option<String> = None;
-            for _ in 0..MAX_SEARCH_PAGES {
+            let mut pages = 0;
+            loop {
                 let mut query = vec![
                     ("category", "spot"),
                     ("orderLinkId", wanted),
                     ("limit", "50"),
                 ];
-                query.extend(extra);
                 if let Some(product) = product {
                     query.push(("symbol", product.as_str()));
                 }
                 if let Some(cursor) = &cursor {
                     query.push(("cursor", cursor));
                 }
-                let (page, next) = self.read_orders(path, &query)?;
-                if let Some(found) = page
-                    .iter()
-                    .filter(|dto| dto.order_link_id == wanted)
-                    .find_map(live_order)
-                {
+                let (page, next) = self.read_orders(source, &query)?;
+                pages += 1;
+                if let Some(found) = read_row(&page, |dto| dto.order_link_id == wanted)? {
                     return Ok(Some(found));
                 }
                 let oldest = page.iter().map(|dto| parse_ms(&dto.created_time)).min();
                 // Newest first: once a page reaches back past the time of sending, nothing older
                 // can be the order.
+                let past = oldest.is_some_and(|time| time > 0 && time < horizon);
                 match next {
-                    Some(next)
-                        if !page.is_empty()
-                            && !oldest.is_some_and(|time| time > 0 && time < horizon) =>
-                    {
+                    Some(next) if !page.is_empty() && !past => {
+                        if pages == MAX_SEARCH_PAGES {
+                            // Better no answer than "not there" from a list not read to its end.
+                            return Err(BrokerError::new(
+                                ErrorKind::Transient,
+                                "Bybit has too many orders to search for this one.",
+                            ));
+                        }
                         cursor = Some(next);
                     }
                     _ => break,
@@ -401,7 +528,8 @@ impl BybitConnection {
         filter: &HistoryFilter,
         cursor: Option<&str>,
     ) -> Result<Page<LiveOrder>> {
-        let limit = page_size(filter.limit, MAX_ORDER_PAGE).to_string();
+        let limit = page_size(filter.limit, MAX_ORDER_PAGE);
+        let limit_text = limit.to_string();
         // A classic account's spot history has no time range.
         let (start, end) = if self.unified {
             clamp_range(filter.start_ms, filter.end_ms)
@@ -410,7 +538,7 @@ impl BybitConnection {
         };
         let begin = start.map(|ms| ms.max(0).to_string());
         let finish = end.map(|ms| ms.max(0).to_string());
-        let mut query = vec![("category", "spot"), ("limit", limit.as_str())];
+        let mut query = vec![("category", "spot"), ("limit", limit_text.as_str())];
         if let Some(product) = &filter.product {
             query.push(("symbol", product.as_str()));
         }
@@ -420,11 +548,41 @@ impl BybitConnection {
         if let Some(finish) = &finish {
             query.push(("endTime", finish));
         }
-        if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
-            query.push(("cursor", cursor));
-        }
-        let (page, next_cursor) = self.read_orders("/v5/order/history", &query)?;
-        let items = page
+        let cursor = cursor.filter(|c| !c.is_empty());
+        let sources = history_sources(self.unified, &filter.statuses);
+        let (rows, next_cursor) = match sources.as_slice() {
+            // One list: Bybit's own cursor goes through as it is.
+            [source] => {
+                let mut query = query;
+                if let Some(cursor) = cursor {
+                    query.push(("cursor", cursor));
+                }
+                self.read_orders(*source, &query)?
+            }
+            _ => {
+                let before = match cursor {
+                    Some(text) => Cursor::decode(text, sources.len())?,
+                    None => Cursor::start(sources.len()),
+                };
+                let mut pages = Vec::with_capacity(sources.len());
+                for (source, position) in sources.iter().zip(&before.lists) {
+                    pages.push(if position.done {
+                        None
+                    } else {
+                        Some(self.read_history_page(
+                            *source,
+                            &query,
+                            position.at.clone(),
+                            &before,
+                        )?)
+                    });
+                }
+                let merged = merge(&before, pages, usize::try_from(limit).unwrap_or(1));
+                let next = (!merged.cursor.is_done()).then(|| merged.cursor.encode());
+                (merged.rows, next)
+            }
+        };
+        let items = rows
             .iter()
             .filter_map(live_order)
             .filter(|order| {
@@ -439,6 +597,36 @@ impl BybitConnection {
             })
             .collect();
         Ok(Page { items, next_cursor })
+    }
+
+    /// The page of one history list that `at` names, without the orders already handed out by an
+    /// earlier page of the merged list. Pages that are left empty by that are stepped over.
+    fn read_history_page(
+        &self,
+        source: Source,
+        query: &[(&str, &str)],
+        mut at: Option<String>,
+        before: &Cursor,
+    ) -> Result<Fetched> {
+        for _ in 0..MAX_EMPTY_PAGES {
+            let mut query = query.to_vec();
+            if let Some(cursor) = &at {
+                query.push(("cursor", cursor));
+            }
+            let (mut rows, next) = self.read_orders(source, &query)?;
+            rows.retain(|dto| !handed_out(&key_of(dto), before.mark.as_ref()));
+            match next {
+                Some(next) if rows.is_empty() => at = Some(next),
+                next => return Ok(Fetched { at, rows, next }),
+            }
+        }
+        // Many pages with nothing new on them: this call gives up the stretch, and the list goes on
+        // from the page reached.
+        Ok(Fetched {
+            next: at.clone(),
+            at,
+            rows: Vec::new(),
+        })
     }
 
     pub(super) fn do_fills(

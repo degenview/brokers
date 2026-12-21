@@ -13,7 +13,7 @@ use super::mapping::{Listing, spec_from};
 use super::signer::BybitSigner;
 use super::stream::{self, WS_URL};
 use super::wire::{
-    ApiKeyInfo, FeeList, InstrumentList, TickerList, WalletList, id_text, parse_decimal,
+    ApiKeyInfo, CoinDto, FeeList, InstrumentList, TickerList, WalletList, id_text, parse_decimal,
 };
 use crate::adapter::{Clock, Connection, Env, Session, StreamHandle, StreamTiming};
 use crate::auth::RequestSigner;
@@ -297,6 +297,47 @@ impl BybitConnection {
     }
 }
 
+/// What of a coin's wallet balance can be used, and what cannot (`available`, `held`; they add up
+/// to the balance).
+///
+/// Only a classic account's spot wallet says what is free (`free`). On a unified account the wallet
+/// says what open spot orders lock (`locked`), but funds can also be reserved for derivatives and
+/// for liabilities, so `walletBalance - locked` can be more than can be traded. The figure used is
+/// then, in this order:
+///
+/// 1. Bybit's own `availableToWithdraw` when it gives one, never more than the balance less
+///    `locked` (what can be withdrawn is what nothing at all uses);
+/// 2. the balance less `locked`, when the answer itself shows nothing else uses funds: the account's
+///    initial margin and the coin's borrowing are both stated and zero;
+/// 3. otherwise nothing: no figure that Bybit states and no proof that none is reserved, so none of
+///    the balance is called available.
+///
+/// What is not available is held, as the model says `available + held` is the total.
+pub(super) fn split_balance(
+    coin: &CoinDto,
+    total: Decimal,
+    account_margin: Option<Decimal>,
+) -> (Decimal, Decimal) {
+    let locked = parse_decimal(&coin.locked)
+        .unwrap_or(Decimal::ZERO)
+        .max(Decimal::ZERO);
+    let total = total.max(Decimal::ZERO);
+    let free_of_orders = (total - locked).max(Decimal::ZERO);
+    let available = if let Some(free) = parse_decimal(&coin.free) {
+        free
+    } else if let Some(reported) = parse_decimal(&coin.available_to_withdraw) {
+        reported.min(free_of_orders)
+    } else if account_margin == Some(Decimal::ZERO)
+        && parse_decimal(&coin.borrow_amount) == Some(Decimal::ZERO)
+    {
+        free_of_orders
+    } else {
+        Decimal::ZERO
+    }
+    .clamp(Decimal::ZERO, total);
+    (available, total - available)
+}
+
 fn wallet_type(unified: bool) -> &'static str {
     if unified { "UNIFIED" } else { "SPOT" }
 }
@@ -324,20 +365,14 @@ impl Connection for BybitConnection {
         let wallet = read_wallet(&self.api, wallet_type(self.unified))?;
         let id = self.account_id();
         let account = wallet.list.into_iter().next().unwrap_or_default();
+        let margin = parse_decimal(&account.total_initial_margin);
         Ok(account
             .coin
             .into_iter()
             .filter(|coin| !coin.coin.is_empty())
             .filter_map(|coin| {
                 let total = parse_decimal(&coin.wallet_balance)?;
-                let held = parse_decimal(&coin.locked)
-                    .unwrap_or(Decimal::ZERO)
-                    .max(Decimal::ZERO);
-                // A classic account's spot wallet states what is free; a unified account's wallet
-                // is the total and what open orders lock.
-                let available = parse_decimal(&coin.free)
-                    .unwrap_or(total - held)
-                    .max(Decimal::ZERO);
+                let (available, held) = split_balance(&coin, total, margin);
                 Some(Balance {
                     account: id.clone(),
                     asset: coin.coin,

@@ -282,6 +282,95 @@ fn balances_keep_available_and_held_apart() {
 }
 
 #[test]
+fn a_unified_balance_is_called_available_only_on_bybits_word_or_proof() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    let figures = |connection: &dyn Connection| -> Vec<(String, String, String)> {
+        connection
+            .balances()
+            .unwrap()
+            .into_iter()
+            .map(|b| {
+                (
+                    b.asset,
+                    b.available.normalize().to_string(),
+                    b.held.normalize().to_string(),
+                )
+            })
+            .collect()
+    };
+    let row = |asset: &str, available: &str, held: &str| {
+        (asset.to_owned(), available.to_owned(), held.to_owned())
+    };
+    // Nothing but open orders uses funds (the account's margin and borrowing are stated, zero):
+    // the balance less what the orders lock is free.
+    assert_eq!(
+        figures(connection.as_ref()),
+        [row("USDT", "10000", "0"), row("BTC", "0.5", "0.1")]
+    );
+    // Margin is in use and Bybit gives no figure of what is free: none of it is called available,
+    // for funds may be reserved that the wallet does not say.
+    fake.with_state(|s| s.margin_in_use = true);
+    assert_eq!(
+        figures(connection.as_ref()),
+        [row("USDT", "0", "10000"), row("BTC", "0", "0.6")]
+    );
+    // Bybit's own figure is used, with margin or without.
+    fake.with_state(|s| s.reports_withdrawable = true);
+    assert_eq!(
+        figures(connection.as_ref()),
+        [row("USDT", "9000", "1000"), row("BTC", "0.45", "0.15")]
+    );
+    fake.with_state(|s| s.margin_in_use = false);
+    assert_eq!(
+        figures(connection.as_ref()),
+        [row("USDT", "9000", "1000"), row("BTC", "0.45", "0.15")]
+    );
+}
+
+#[test]
+fn what_a_balance_calls_available_never_exceeds_what_open_orders_leave() {
+    use super::connection::split_balance;
+    use super::wire::CoinDto;
+    use rust_decimal::Decimal;
+    let coin = |locked: &str, withdrawable: &str, borrowed: &str| CoinDto {
+        coin: "BTC".to_owned(),
+        wallet_balance: "1".to_owned(),
+        locked: locked.to_owned(),
+        available_to_withdraw: withdrawable.to_owned(),
+        borrow_amount: borrowed.to_owned(),
+        ..CoinDto::default()
+    };
+    let total = Decimal::ONE;
+    let zero = Some(Decimal::ZERO);
+    let split = |coin: &CoinDto, margin| {
+        let (a, h) = split_balance(coin, total, margin);
+        (a.to_string(), h.to_string())
+    };
+    // A figure bigger than the balance less the locked part is cut to it.
+    assert_eq!(
+        split(&coin("0.25", "0.9", "0"), zero),
+        ("0.75".into(), "0.25".into())
+    );
+    // Borrowing, or an account whose margin is not stated, is no proof that nothing else is
+    // reserved.
+    assert_eq!(
+        split(&coin("0.25", "", "0.1"), zero),
+        ("0".into(), "1".into())
+    );
+    assert_eq!(
+        split(&coin("0.25", "", "0"), None),
+        ("0".into(), "1".into())
+    );
+    assert_eq!(
+        split(&coin("0.25", "", "0"), zero),
+        ("0.75".into(), "0.25".into())
+    );
+    // More locked than the balance (a stale figure) leaves nothing, and never a negative amount.
+    assert_eq!(split(&coin("2", "", "0"), zero), ("0".into(), "1".into()));
+}
+
+#[test]
 fn a_classic_account_reads_its_spot_wallet_and_gets_limit_orders_only() {
     let fake = FakeBybit::start();
     fake.with_state(|s| s.classic = true);

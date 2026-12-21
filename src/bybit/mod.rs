@@ -12,6 +12,7 @@ mod connection;
 mod descriptor;
 #[cfg(any(test, feature = "testing"))]
 pub mod fake;
+mod history;
 mod mapping;
 mod orders;
 pub mod signer;

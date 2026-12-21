@@ -44,15 +44,15 @@ Every shape listed under "Inferred" is untested against Bybit.
 | Operation | Endpoint | Notes |
 | --- | --- | --- |
 | Key, account | `GET /v5/user/query-api` | See above. |
-| Balances | `GET /v5/account/wallet-balance?accountType=UNIFIED` (classic: `SPOT`) | Held is `locked`. Available is `free` when the wallet states it (classic spot only), else `walletBalance - locked`. |
+| Balances | `GET /v5/account/wallet-balance?accountType=UNIFIED` (classic: `SPOT`) | What is *available* is only what Bybit says or what the answer proves; see "Balances" below. Held is the rest of `walletBalance`. |
 | Markets | `GET /v5/market/instruments-info?category=spot` | Step of price = `tickSize`, of size = `basePrecision`, of an amount = `quotePrecision`; minimum size `minOrderQty`, minimum value `minOrderAmt`. A market missing any of them is **not offered**. A market whose `status` is not `Trading` is shown offline. |
 | Quote | `GET /v5/market/tickers?category=spot&symbol=` | Bid, ask, last; stamped with the answer's `time`. |
 | Preview | estimates only | Bybit has **no order-test endpoint**. Fee and total are worked out here from the book and `GET /v5/account/fee-rate`; a limit that crosses the book pays the taker rate. The market's own rules are checked by the model before and by Bybit when the order is sent. |
 | Place | `POST /v5/order/create` | Sent once, with `orderLinkId` = our client id (letters, digits, `-`, `_`, at most 36). `isLeverage: 0`, `orderFilter: Order`. |
-| Cancel | `POST /v5/order/cancel` | One request per order, by market and `orderId`. |
+| Cancel | `POST /v5/order/cancel` | One request per order, by market and `orderId`, after reading which kind of order it is (`orderFilter`; see "Conditional orders"). |
 | Change | `POST /v5/order/amend` | In place; the order keeps its number. Sends only what differs: `qty` is the new **total**, `price` the new price. |
 | Read | `GET /v5/order/realtime`, `/v5/order/history`, `GET /v5/execution/list` | See below. |
-| Find by client id | `realtime` (with `openOnly=1`), then `history`, filtered by `orderLinkId` | "Not found" is answered only when both were read. |
+| Find by client id | every list Bybit keeps orders in, filtered by `orderLinkId`: open orders, `realtime` with `openOnly=1`, `history`, and `history` for each of `Cancelled`, `Rejected` and `Deactivated` | "Not found" is answered only when **every** list was read, each with its `list` present. A list that is missing from an answer, or an answer that cannot be read, is an error, so the order stays unconfirmed. |
 | Fee summary | `GET /v5/account/fee-rate?category=spot` | BTCUSDT's rates stand for the account; the tier is the key's `vipLevel`. |
 | Account stream | private WebSocket, topic `order.spot` | See below. |
 
@@ -61,8 +61,29 @@ combined with IOC or FOK it is refused before sending), and market orders on a *
 whose size can be in the base coin (`marketUnit: baseCoin`) or the quote coin
 (`quoteCoin`). Good-til-date and day orders are refused before anything is sent. **Stop-limit orders
 are not placed**: Bybit's spot stop orders are conditional orders (`orderFilter: StopOrder`/`tpslOrder`)
-with their own rules; such orders placed elsewhere are shown, and can be cancelled, as order type
-`Other`.
+with their own rules; such orders placed elsewhere are shown as order type `Other`, and the stop and
+TP/SL kinds can be cancelled (see "Conditional orders").
+
+## Conditional orders
+
+A unified account's open orders (`/v5/order/realtime`) hold **every kind** of order unless
+`orderFilter` narrows them (conditional, spot TP/SL, OCO). Bybit's cancel looks for an ordinary
+order unless its own `orderFilter` (`Order`, `StopOrder`, `tpslOrder`; spot only) says otherwise, and
+it leaves a conditional order live when it is not told. So a cancel first reads the order
+(`realtime`, by market and number) and sends:
+
+* no `orderFilter` for an ordinary order, and for an order that has already triggered (it rests in
+  the book as an ordinary one);
+* `orderFilter: StopOrder` for an order waiting for its trigger with `stopOrderType` `Stop`;
+* `orderFilter: tpslOrder` for one with `stopOrderType` `tpslOrder`;
+* **nothing** for any other order waiting for a trigger (`OcoOrder`, `BidirectionalTpslOrder`,
+  `TakeProfit`...): the cancel endpoint documents no filter for them, so the result is `Rejected`
+  with a sentence that says to cancel it on Bybit. Nothing is sent, so nothing is guessed.
+
+If the order cannot be read, the cancel is an error and nothing is sent. An order's id stays
+`SYMBOL:orderId`, so it does not change when an order triggers. Inferred, not verified: that a spot
+conditional order is `stopOrderType: Stop` and a spot TP/SL order `tpslOrder` (the enum lists both),
+and that an order that has triggered is cancelled as an ordinary one.
 
 ## Order ids and lists
 
@@ -70,10 +91,26 @@ with their own rules; such orders placed elsewhere are shown, and can be cancell
   `SYMBOL:orderId` (`BTCUSDT:1321003749386327552`).
 * Open orders are read for the whole spot category, 50 a page, following `nextPageCursor`, up to
   1000 orders; more than that is an error, not a silently short list.
+* A list answer **must carry its `list`** (empty is fine). An answer without it is not "no orders":
+  it is an error (`Invalid`, "could not be read") for open orders, history, executions, markets,
+  prices and fee rates alike. This matters most for a lookup by client id or by number: a lookup
+  that read nothing is not evidence that the order is not there, so an unconfirmed order is not
+  cleared as `NotPlaced` on it.
 * History is `/v5/order/history`, 50 a page. Bybit answers a **time range of at most 7 days** (for
   unified accounts; a classic account's spot history takes no range): a longer range is cut to its
-  **newest** 7 days. Cancelled and rejected orders older than 24 hours are not in Bybit's history
-  for unified accounts.
+  **newest** 7 days. Since 2026-12-03 a unified account's history leaves out `Cancelled`,
+  `Rejected` and `Deactivated` unless the request names `orderStatus` (and for these Bybit keeps
+  24 hours, not 7 days). So a history is read as up to four lists: the plain one (`Filled`,
+  `PartiallyFilledCanceled`) and one request per hidden status. The pages of these lists are merged
+  into one, newest first, and `next_cursor` is an opaque marker of the position in all of them. A
+  history filtered by status asks only for what it needs: `Cancelled` reads the plain list (for
+  `PartiallyFilledCanceled`), `Cancelled` and `Deactivated`; `Failed` reads `Rejected`. A classic
+  account's history has no `orderStatus` and keeps every closed order, so it is one list. Orders
+  older than 24 hours that were cancelled with nothing filled are therefore not in a unified
+  account's history at all.
+* An order's status is read from the lists in turn (open, recently closed, history, hidden
+  statuses), so a cancelled order is still found by number or by client id for the 24 hours Bybit
+  keeps it.
 * Executions are `/v5/execution/list`, 100 a page, with the same 7-day limit on a range.
 * A fill's fee is in the quote coin when Bybit charged it there, converted at the fill's price when
   it was charged in the base coin, and **shown as 0 when it was charged in a third coin** (no price
@@ -81,6 +118,27 @@ with their own rules; such orders placed elsewhere are shown, and can be cancell
   maker rate (the coin received).
 * A market order is read with the unit Bybit states (`marketUnit`); one that states none is a size
   in the quote coin for a buy and the base coin for a sale (classic spot behaviour).
+
+## Balances
+
+* **Classic** (`SPOT` wallet): available is `free`, which that wallet states; held is the rest.
+* **Unified**: Bybit's `locked` covers open **spot** orders only, but a unified account's funds can
+  also be reserved for derivatives and liabilities, so `walletBalance - locked` can be more than
+  can be traded. Available is therefore, in this order:
+  1. the coin's `availableToWithdraw` when Bybit gives one (never more than `walletBalance -
+     locked`; what can be withdrawn is what nothing at all uses, so it can understate but not
+     overstate what can be traded);
+  2. `walletBalance - locked` only when the answer itself shows nothing else is in use: the
+     account's `totalInitialMargin` and the coin's `borrowAmount` are both stated and zero;
+  3. otherwise **zero**: Bybit states no figure and nothing proves that no funds are reserved, so none
+     of the balance is called available.
+  Held is `walletBalance - available`, so the two add up to the wallet balance. In case 3 the whole
+  balance is shown as held: it is there, but not offered as free to trade.
+* Inferred, not verified: whether a unified wallet answers `availableToWithdraw` or leaves it empty
+  (the documentation describes it without saying; the WebSocket wallet example fills it, the REST
+  example's coin is zero), and that `totalInitialMargin` is `0` for an account that uses no margin.
+  If Bybit leaves the field empty and the account uses margin, available shows 0 until a figure is
+  read some other way.
 
 ## Account types
 
@@ -154,9 +212,16 @@ until the code has been read (`api.rs`).
 * That `GET /v5/user/query-api` reports `permissions.Spot` containing `SpotTrade` for a key with
   Spot Trade ticked, and that `Wallet` is non-empty only for keys with a transfer or withdraw
   permission (the documentation lists the possible values, not which ticks produce them).
-* That `openOnly=1` on `/v5/order/realtime` returns recent closed orders for the spot category of a
-  unified account (documented as "a maximum of recent 500 closed status records"), and that a
-  classic account ignores it: the history is read next either way.
+* Whether `openOnly=1` on `/v5/order/realtime` returns the recent closed orders **instead of** the
+  open ones or **as well as** them (the documentation says "return cancelled, rejected or totally
+  filled orders"): lookups read the plain list and the `openOnly=1` list both, so either is fine. A
+  classic account does not support the parameter and is not sent it.
+* That the hidden-status requests (`orderStatus=Cancelled`, `Rejected`, `Deactivated`) are answered
+  for a start and end time that reach back more than 24 hours with the orders that exist (Bybit
+  documents 24 hours of data for them), instead of being refused; the time range is passed on as
+  asked.
+* That `PartiallyFilledCanceled` is in the plain history of a unified spot account (it is a closed
+  status and not one of the three the documentation says are left out).
 * That a classic account's `/v5/order/history` rejects no parameter this adapter sends (it sends no
   time range there).
 * That `order.spot` is accepted as a topic by every account type, and that the order push carries
