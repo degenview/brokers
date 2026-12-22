@@ -521,6 +521,14 @@ impl HttpClient {
             }
         }
         let suffix = self.signer.query_suffix(&parts)?;
+        // The same for a signature a signer puts in the query or the body (`signature=<hex>`).
+        for text in std::iter::once(suffix.as_str()).chain(form_body.as_deref()) {
+            for (name, value) in text.split('&').filter_map(|pair| pair.split_once('=')) {
+                if name.to_ascii_lowercase().contains("sign") {
+                    self.scrubber.learn(value);
+                }
+            }
+        }
         let full_query = match (own_query.is_empty(), suffix.is_empty()) {
             (_, true) => own_query,
             (true, false) => format!("?{suffix}"),
