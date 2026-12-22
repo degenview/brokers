@@ -1,0 +1,1 @@
+{"success":false,"ret_msg":"Batch subscription partially succeeded and partially failed.Successful subscriptions are as follows:[]. Subscription to the following topics failed because the topic does not exist or there is a subscription conflict:[order.bogus].","op":"subscribe","conn_id":"dckit40iosictgg71r9g-27w9"}
