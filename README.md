@@ -1,7 +1,7 @@
 # Brokers Crate
 
 Broker adapters and a trading model for [DegenView](https://github.com/degenview/degenview).
-Coinbase Advanced Trade, Binance, Kraken, OKX, Bitvavo, Bitpanda Fusion and Bybit (spot), Robinhood (crypto) and Alpaca (US stocks and ETFs). Blocking Rust: no UI, no database, no async runtime.
+Coinbase Advanced Trade, Binance, Kraken, OKX, Bitvavo, Bitpanda Fusion, Bybit and BingX (spot), Robinhood (crypto) and Alpaca (US stocks and ETFs). Blocking Rust: no UI, no database, no async runtime.
 
 ## Responsibilities
 
@@ -59,8 +59,9 @@ for a permission that would allow it.
 | `robinhood` | real, `experimental`, `us_only` (US customers) | Crypto Trading API key and your Ed25519 private key: `api_key` and `private_key` |
 | `bitpanda` | real, `experimental` | Bitpanda Fusion API key: `api_key` (Read + Trade, never Transfer) |
 | `bybit` | real, `experimental` | Bybit (global, spot) HMAC API key: `api_key` and `secret_key` (Read-Write with Spot Trade, never Withdrawal or Transfer) |
+| `bingx` | real, `experimental` | BingX (global, spot) API key: `api_key` and `secret_key` (read-only plus spot trading, never Withdrawal or any Transfer) |
 
-Details and what was verified: [docs/coinbase.md](docs/coinbase.md), [docs/binance.md](docs/binance.md), [docs/kraken.md](docs/kraken.md), [docs/okx.md](docs/okx.md), [docs/alpaca.md](docs/alpaca.md), [docs/bitvavo.md](docs/bitvavo.md), [docs/robinhood.md](docs/robinhood.md), [docs/bitpanda.md](docs/bitpanda.md), [docs/bybit.md](docs/bybit.md).
+Details and what was verified: [docs/coinbase.md](docs/coinbase.md), [docs/binance.md](docs/binance.md), [docs/kraken.md](docs/kraken.md), [docs/okx.md](docs/okx.md), [docs/alpaca.md](docs/alpaca.md), [docs/bitvavo.md](docs/bitvavo.md), [docs/robinhood.md](docs/robinhood.md), [docs/bitpanda.md](docs/bitpanda.md), [docs/bybit.md](docs/bybit.md), [docs/bingx.md](docs/bingx.md).
 Adding a broker: [docs/adding-a-broker.md](docs/adding-a-broker.md).
 
 ## Example
