@@ -18,6 +18,7 @@
 //! * `bitpanda` (feature `bitpanda`): Bitpanda Fusion spot, over its REST API; its account is
 //!   polled, as it has no stream.
 //! * `bybit` (feature `bybit`): Bybit spot, over its v5 REST API and private WebSocket.
+//! * `bingx` (feature `bingx`): BingX spot, over its REST API and user-data WebSocket.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -40,6 +41,8 @@ pub mod ws;
 pub mod alpaca;
 #[cfg(feature = "binance")]
 pub mod binance;
+#[cfg(feature = "bingx")]
+pub mod bingx;
 #[cfg(feature = "bitpanda")]
 pub mod bitpanda;
 #[cfg(feature = "bitvavo")]
@@ -99,6 +102,7 @@ mod guard_tests {
                             || name == "robinhood"
                             || name == "bitpanda"
                             || name == "bybit"
+                            || name == "bingx"
                     })
                 {
                     continue;
@@ -139,6 +143,7 @@ mod guard_tests {
                 "robinhood",
                 "bitpanda",
                 "bybit",
+                "bingx",
             ] {
                 assert!(
                     !lower.contains(name),
