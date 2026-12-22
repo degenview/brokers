@@ -3,7 +3,7 @@ name = "degenview-brokers"
 version = "0.12.0"
 edition = "2024"
 rust-version = "1.95"
-description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca (US stocks and ETFs), Bitvavo spot, Robinhood crypto, Bitpanda Fusion and Bybit spot."
+description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca (US stocks and ETFs), Bitvavo spot, Robinhood crypto, Bitpanda Fusion, Bybit and BingX spot."
 license = "GPL-3.0-only"
 repository = "https://github.com/degenview/brokers"
 readme = "README.md"
@@ -13,7 +13,7 @@ categories = ["api-bindings", "finance"]
 include = ["/src", "/docs", "/README.md", "/LICENSE", "/Cargo.toml"]
 
 [features]
-default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo", "robinhood", "bitpanda", "bybit"]
+default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo", "robinhood", "bitpanda", "bybit", "bingx"]
 # The Coinbase Advanced Trade adapter (spot).
 coinbase = []
 # The Binance spot adapter (api.binance.com, HMAC keys).
@@ -32,6 +32,8 @@ robinhood = []
 bitpanda = []
 # The Bybit spot adapter (api.bybit.com, v5 API, API key and secret).
 bybit = []
+# The BingX spot adapter (open-api.bingx.com, API key and secret; its account stream is gzip-compressed).
+bingx = ["dep:flate2"]
 # A loopback mock exchange and the shared conformance scenarios, for this crate's tests and for
 # the application's. Never enable it in a shipped build.
 testing = []
@@ -54,6 +56,9 @@ tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 ring = "0.17"
 base64 = "0.22"
 getrandom = "0.4.3"
+# Gunzips BingX's account stream (every frame is gzip). Already in the tree through ureq; only the
+# pure-Rust backend is used.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 
 [[example]]
 name = "mock_exchange"
@@ -70,6 +75,10 @@ required-features = ["testing", "bitpanda"]
 [[example]]
 name = "bybit_mock"
 required-features = ["testing", "bybit"]
+
+[[example]]
+name = "bingx_mock"
+required-features = ["testing", "bingx"]
 
 [[example]]
 name = "bybit_testnet"
