@@ -191,6 +191,10 @@ until the code has been read (`api.rs`).
 * Bybit sends no snapshot: a connection that opens or reopens says `Connected` and the runtime reads
   the orders, which is how anything missed while it was down is found. A change can arrive twice;
   the book ignores the repeat.
+* Bybit pushes an order message for every change of an order, a cancel, an amend or a new order
+  made over REST included (the private order page lists the same fields as REST, `marketUnit` too).
+  The fake does that for `examples/bybit_mock.rs` (`BybitExchange::announce_rest_changes`); it is
+  off in the conformance suite, which announces by hand. Inferred from the documentation, not seen.
 * An amend of a post-only order on a unified account that would now take is accepted and then
   rejected **asynchronously** (an order push with `Rejected`); the amend call itself returns
   success and the order's own state, read or pushed, says how it went.

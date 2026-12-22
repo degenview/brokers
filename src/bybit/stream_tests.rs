@@ -7,9 +7,13 @@ use super::Bybit;
 use super::fake::{FakeBybit, FakeStream, SECRET_KEY, credentials, order_push};
 use crate::adapter::{Broker, Connection, Env, StreamTiming};
 use crate::model::events::{EventSink, StreamEvent};
-use crate::model::types::OrderStatus;
+use crate::model::orders::OrderChange;
+use crate::model::types::{
+    ClientOrderId, OrderDraft, OrderKind, OrderStatus, ProductId, Side, TimeInForce,
+};
 use crate::net::{Network, Proxy, ProxyProtocol, Route};
 use crate::testing::network::ScriptedNetwork;
+use rust_decimal::Decimal;
 
 #[derive(Default)]
 struct Collector(Mutex<Vec<StreamEvent>>);
@@ -249,5 +253,98 @@ fn a_route_that_changes_drops_the_socket_and_the_stream_reconnects() {
         e.iter()
             .any(|e| matches!(e, StreamEvent::Disconnected { .. }))
     });
+    handle.stop();
+}
+
+#[test]
+fn what_the_rest_calls_change_is_announced_on_the_stream_like_bybit_does() {
+    let exchange = super::fake::BybitExchange::start();
+    exchange.announce_rest_changes();
+    let sink = Arc::new(Collector::default());
+    let connection = connection(&exchange.rest, &exchange.stream);
+    let mut handle = connection.open_stream(sink.clone()).unwrap();
+    sink.wait_for("connected", |e| connected_count(e) == 1);
+
+    let draft = OrderDraft {
+        product: ProductId::new("BTCUSDT"),
+        side: Side::Buy,
+        kind: OrderKind::Limit {
+            base_size: "0.001".parse().unwrap(),
+            price: "80000.00".parse().unwrap(),
+            tif: TimeInForce::GoodTilCancelled,
+            post_only: false,
+        },
+    };
+    let placed = connection
+        .place(&draft, &ClientOrderId::new("announce-1"))
+        .unwrap();
+    let statuses = |sink: &Collector| -> Vec<(OrderStatus, Option<Decimal>)> {
+        sink.events()
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Orders { orders, .. } => Some(orders),
+                _ => None,
+            })
+            .flatten()
+            .filter(|o| o.id == placed.order_id)
+            .map(|o| (o.status, o.limit_price))
+            .collect()
+    };
+    sink.wait_for("the new order", |_| !statuses(&sink).is_empty());
+    assert_eq!(statuses(&sink)[0].0, OrderStatus::Open);
+
+    let order = connection.order(&placed.order_id).unwrap();
+    connection
+        .amend(
+            &order,
+            &OrderChange {
+                price: Some("79000.00".parse().unwrap()),
+                ..OrderChange::default()
+            },
+        )
+        .unwrap();
+    sink.wait_for("the amended order", |_| {
+        statuses(&sink)
+            .iter()
+            .any(|s| s.1 == Some("79000.00".parse().unwrap()))
+    });
+
+    connection
+        .cancel(std::slice::from_ref(&placed.order_id))
+        .unwrap();
+    sink.wait_for("the cancelled order", |_| {
+        statuses(&sink)
+            .iter()
+            .any(|s| s.0 == OrderStatus::Cancelled)
+    });
+    handle.stop();
+}
+
+#[test]
+fn the_rest_fake_is_silent_on_the_stream_until_asked_to_announce() {
+    let exchange = super::fake::BybitExchange::start();
+    let sink = Arc::new(Collector::default());
+    let connection = connection(&exchange.rest, &exchange.stream);
+    let mut handle = connection.open_stream(sink.clone()).unwrap();
+    sink.wait_for("connected", |e| connected_count(e) == 1);
+    let draft = OrderDraft {
+        product: ProductId::new("BTCUSDT"),
+        side: Side::Buy,
+        kind: OrderKind::Limit {
+            base_size: "0.001".parse().unwrap(),
+            price: "80000.00".parse().unwrap(),
+            tif: TimeInForce::GoodTilCancelled,
+            post_only: false,
+        },
+    };
+    connection
+        .place(&draft, &ClientOrderId::new("quiet-1"))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        sink.events()
+            .iter()
+            .all(|e| !matches!(e, StreamEvent::Orders { .. }))
+    );
     handle.stop();
 }

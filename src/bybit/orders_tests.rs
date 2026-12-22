@@ -118,6 +118,47 @@ fn market_orders_say_which_coin_their_size_is_in() {
 }
 
 #[test]
+fn a_market_order_reads_back_in_the_unit_it_was_placed_in() {
+    let fake = FakeBybit::start();
+    let connection = connect(&fake);
+    for (n, (side, size, expected)) in [
+        // A purchase sized in the base coin is not read as an amount to spend.
+        (
+            Side::Buy,
+            OrderSize::Base(d("0.001")),
+            OrderSize::Base(d("0.001")),
+        ),
+        (
+            Side::Buy,
+            OrderSize::Quote(d("50")),
+            OrderSize::Quote(d("50")),
+        ),
+        (
+            Side::Sell,
+            OrderSize::Base(d("0.002")),
+            OrderSize::Base(d("0.002")),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let placed = connection
+            .place(
+                &OrderDraft {
+                    product: ProductId::new("BTCUSDT"),
+                    side,
+                    kind: OrderKind::Market { size },
+                },
+                &ClientOrderId::new(format!("rb-{n}")),
+            )
+            .unwrap();
+        let read = connection.order(&placed.order_id).unwrap();
+        assert_eq!(read.size, Some(expected), "{side:?} {size:?}");
+        assert_eq!(read.order_type, OrderType::Market);
+    }
+}
+
+#[test]
 fn nothing_is_sent_by_a_key_that_cannot_trade_or_under_an_id_bybit_would_not_take() {
     let fake = FakeBybit::start();
     fake.with_state(|s| s.view_only_key = true);

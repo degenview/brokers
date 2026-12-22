@@ -10,6 +10,8 @@ use degenview_brokers::bybit::fake::{API_KEY, BybitExchange, SECRET_KEY};
 
 fn main() {
     let exchange = BybitExchange::start();
+    // Like Bybit, push an order message for every order the REST calls create, amend or cancel.
+    exchange.announce_rest_changes();
     println!("Mock Bybit running. Leave this window open.\n");
     println!("REST:      {}", exchange.rest.url());
     println!("WebSocket: {}\n", exchange.stream.url);

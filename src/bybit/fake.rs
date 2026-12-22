@@ -48,6 +48,21 @@ pub struct FakeOrder {
     pub updated_ms: i64,
     /// `Stop` (a spot conditional order), `tpslOrder` (a spot TP/SL order) or empty (ordinary).
     pub stop_type: String,
+    /// `baseCoin` or `quoteCoin` for a market order on a unified account, else empty: what the
+    /// order lists echo of the request's `marketUnit` (and of Bybit's default when it had none).
+    pub market_unit: String,
+}
+
+/// Where the REST fake announces what it changes: the fake stream's queue. Bybit pushes an order
+/// message on `order.spot` for every change of an order, whatever caused it (a REST call included).
+pub struct PushSink(Arc<StreamInner>);
+
+impl PushSink {
+    fn announce(&self, order: &FakeOrder) {
+        let mut row = order_json(order);
+        row["category"] = json!("spot");
+        push_message(&self.0, &row);
+    }
 }
 
 impl FakeOrder {
@@ -111,6 +126,9 @@ pub struct State {
     pub status_for_next_write: Option<u16>,
     /// Refuse every cancel as "order does not exist", whatever the order is.
     pub cancel_refused: bool,
+    /// Announce each order the REST calls create, amend or cancel on the fake stream, as Bybit
+    /// does. Set by [`BybitExchange::announce_rest_changes`].
+    pub push_sink: Option<PushSink>,
     /// How far Bybit's clock is ahead of this computer's.
     pub clock_skew_ms: i64,
     /// Refuse a timestamp outside the receive window, as Bybit does. Off by default: the
@@ -152,6 +170,7 @@ impl Default for State {
             status_after_create: None,
             status_for_next_write: None,
             cancel_refused: false,
+            push_sink: None,
             clock_skew_ms: 0,
             enforce_window: false,
             margin_in_use: false,
@@ -187,7 +206,7 @@ fn order_json(order: &FakeOrder) -> Value {
         "leavesQty": (order.quantity.parse::<Decimal>().unwrap_or_default() - executed).to_string(),
         "leavesValue": "0", "cumExecQty": order.executed, "cumExecValue": value,
         "cumExecFee": "0", "timeInForce": order.tif, "orderType": order.kind,
-        "stopOrderType": order.stop_type, "orderIv": "", "marketUnit": "",
+        "stopOrderType": order.stop_type, "orderIv": "", "marketUnit": order.market_unit,
         "triggerPrice": if order.stop_type.is_empty() { "0.00" } else { "85000.00" },
         "takeProfit": "", "stopLoss": "", "createdTime": order.created_ms.to_string(),
         "updatedTime": order.updated_ms.to_string()
@@ -308,6 +327,7 @@ impl FakeBybit {
                 created_ms: now,
                 updated_ms: now,
                 stop_type: stop_type.to_owned(),
+                market_unit: String::new(),
             });
             super::mapping::compound_id(MARKET, &id.to_string())
         })
@@ -604,6 +624,7 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             let link = body["orderLinkId"].as_str().map(str::to_owned);
             // Bybit looks for an ordinary order unless the request names another kind.
             let wanted = body["orderFilter"].as_str().unwrap_or("Order").to_owned();
+            let sink = state.push_sink.as_ref().map(|s| PushSink(Arc::clone(&s.0)));
             let cancelled = (!state.cancel_refused)
                 .then(|| {
                     state.orders.iter_mut().find(|o| {
@@ -618,7 +639,13 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
                 Some(order) => {
                     order.status = "Cancelled".to_owned();
                     order.updated_ms = SystemClock.now_ms();
-                    success(&json!({"orderId": order.id.to_string(), "orderLinkId": order.link_id}))
+                    let reply = success(
+                        &json!({"orderId": order.id.to_string(), "orderLinkId": order.link_id}),
+                    );
+                    if let Some(sink) = &sink {
+                        sink.announce(order);
+                    }
+                    reply
                 }
                 None => refusal(170_213, "Order does not exist."),
             }
@@ -742,6 +769,17 @@ fn create(state: &mut State, body: &Value) -> Reply {
     if kind == "Market" && state.classic && body.get("marketUnit").is_some() {
         return refusal(10001, "marketUnit is not supported for classic accounts.");
     }
+    // Bybit echoes the unit of a unified account's spot market order, and when the request names
+    // none, applies its default: a buy is an amount of the quote coin, a sale of the base coin.
+    let market_unit = if kind == "Market" && !state.classic {
+        match body["marketUnit"].as_str() {
+            Some(unit) if !unit.is_empty() => unit.to_owned(),
+            _ if text("side") == "Sell" => "baseCoin".to_owned(),
+            _ => "quoteCoin".to_owned(),
+        }
+    } else {
+        String::new()
+    };
     state.next_id += 1;
     let now = SystemClock.now_ms();
     let order = FakeOrder {
@@ -766,8 +804,12 @@ fn create(state: &mut State, body: &Value) -> Reply {
         created_ms: now,
         updated_ms: now,
         stop_type: String::new(),
+        market_unit,
     };
     let reply = json!({"orderId": order.id.to_string(), "orderLinkId": order.link_id});
+    if let Some(sink) = &state.push_sink {
+        sink.announce(&order);
+    }
     state.orders.push(order);
     if let Some(status) = state.status_after_create.take() {
         Reply::json(status, "")
@@ -780,6 +822,7 @@ fn create(state: &mut State, body: &Value) -> Reply {
 }
 
 fn amend(state: &mut State, body: &Value) -> Reply {
+    let sink = state.push_sink.as_ref().map(|s| PushSink(Arc::clone(&s.0)));
     let number = body["orderId"].as_str().and_then(|n| n.parse::<i64>().ok());
     let symbol = body["symbol"].as_str().unwrap_or_default();
     let Some(order) = state
@@ -809,7 +852,11 @@ fn amend(state: &mut State, body: &Value) -> Reply {
         order.price = price.to_owned();
     }
     order.updated_ms = SystemClock.now_ms();
-    success(&json!({"orderId": order.id.to_string(), "orderLinkId": order.link_id}))
+    let reply = success(&json!({"orderId": order.id.to_string(), "orderLinkId": order.link_id}));
+    if let Some(sink) = &sink {
+        sink.announce(order);
+    }
+    reply
 }
 
 // ---- The account stream --------------------------------------------------------------------------
@@ -838,6 +885,16 @@ struct StreamInner {
     outbox: Mutex<VecDeque<String>>,
     /// Send nothing at all (a dead feed).
     silent: AtomicBool,
+}
+
+fn push_message(inner: &StreamInner, order: &Value) {
+    let message = json!({"id": "fake", "topic": "order.spot",
+        "creationTime": SystemClock.now_ms(), "data": [order]});
+    inner
+        .outbox
+        .lock()
+        .expect("outbox")
+        .push_back(message.to_string());
 }
 
 impl FakeStream {
@@ -875,13 +932,12 @@ impl FakeStream {
 
     /// Queues an order push for every open connection, as the server would wrap it.
     pub fn push(&self, order: &Value) {
-        let message = json!({"id": "fake", "topic": "order.spot",
-            "creationTime": SystemClock.now_ms(), "data": [order]});
-        self.inner
-            .outbox
-            .lock()
-            .expect("outbox")
-            .push_back(message.to_string());
+        push_message(&self.inner, order);
+    }
+
+    /// Where the REST fake announces its changes.
+    pub fn sink(&self) -> PushSink {
+        PushSink(Arc::clone(&self.inner))
     }
 
     /// Queues a raw message.
@@ -1042,6 +1098,14 @@ impl BybitExchange {
         }
     }
 
+    /// From now on the REST fake announces every order it creates, amends or cancels on the stream,
+    /// as Bybit does (an order push for each change, whatever caused it). Off by default: the
+    /// conformance suite announces by hand, to test the stream's own cases.
+    pub fn announce_rest_changes(&self) {
+        let sink = self.stream.sink();
+        self.rest.with_state(|s| s.push_sink = Some(sink));
+    }
+
     fn announce(&self, id: &str, status: &str, filled: &str) {
         let (symbol, number) = super::mapping::split_id(id).expect("a compound order id");
         let number: i64 = number.parse().expect("a numeric order id");
@@ -1162,5 +1226,37 @@ impl crate::testing::conformance::Exchange for BybitExchange {
 
     fn rate_limit_next(&self, requests: usize) {
         self.rest.with_state(|s| s.rate_limit_next = requests);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_market_order_without_a_unit_gets_bybits_default_and_the_lists_echo_it() {
+        let mut state = State::default();
+        for (side, unit) in [("Buy", "quoteCoin"), ("Sell", "baseCoin")] {
+            let body = json!({"category": "spot", "symbol": MARKET, "side": side,
+                "orderType": "Market", "qty": "0.001", "orderLinkId": format!("d-{side}")});
+            create(&mut state, &body);
+            let order = state.orders.last().expect("an order");
+            assert_eq!(order.market_unit, unit);
+            assert_eq!(order_json(order)["marketUnit"], unit);
+        }
+        // Named, the unit is kept; a limit order and a classic account's order have none.
+        let body = json!({"category": "spot", "symbol": MARKET, "side": "Buy",
+            "orderType": "Market", "qty": "0.001", "marketUnit": "baseCoin"});
+        create(&mut state, &body);
+        assert_eq!(state.orders.last().unwrap().market_unit, "baseCoin");
+        let body = json!({"category": "spot", "symbol": MARKET, "side": "Buy",
+            "orderType": "Limit", "qty": "0.001", "price": "90000.00"});
+        create(&mut state, &body);
+        assert_eq!(state.orders.last().unwrap().market_unit, "");
+        state.classic = true;
+        let body = json!({"category": "spot", "symbol": MARKET, "side": "Buy",
+            "orderType": "Market", "qty": "50"});
+        create(&mut state, &body);
+        assert_eq!(state.orders.last().unwrap().market_unit, "");
     }
 }
