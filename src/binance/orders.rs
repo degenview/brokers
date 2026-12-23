@@ -434,6 +434,14 @@ impl BinanceConnection {
         })
     }
 
+    /// The account's trades in one market: the latest `limit`, or those `which` narrows it to.
+    fn trades(&self, symbol: &str, limit: u32, which: &[(&str, &str)]) -> Result<Vec<TradeDto>> {
+        let limit = limit.to_string();
+        let mut query = vec![("symbol", symbol), ("limit", limit.as_str())];
+        query.extend_from_slice(which);
+        decode(self.get("/api/v3/myTrades", &query)?, "the trade list")
+    }
+
     pub(super) fn do_fills(
         &self,
         filter: &FillFilter,
@@ -446,7 +454,6 @@ impl BinanceConnection {
             });
         }
         let limit = page_size(filter.limit);
-        let limit_text = limit.to_string();
         // One order names its own market and number.
         let of_order = filter.order.as_ref().and_then(|id| split_id(id.as_str()));
         let order_number = of_order.map(|(_, number)| number.to_string());
@@ -471,19 +478,17 @@ impl BinanceConnection {
             for (from, to) in &ranges {
                 let start = from.map(|ms| ms.to_string());
                 let end = to.map(|ms| ms.to_string());
-                let mut query: Vec<(&str, &str)> =
-                    vec![("symbol", symbol.as_str()), ("limit", limit_text.as_str())];
+                let mut which: Vec<(&str, &str)> = Vec::new();
                 if let Some(number) = &order_number {
-                    query.push(("orderId", number));
+                    which.push(("orderId", number));
                 }
                 if let Some(start) = &start {
-                    query.push(("startTime", start));
+                    which.push(("startTime", start));
                 }
                 if let Some(end) = &end {
-                    query.push(("endTime", end));
+                    which.push(("endTime", end));
                 }
-                let list: Vec<TradeDto> =
-                    decode(self.get("/api/v3/myTrades", &query)?, "the trade list")?;
+                let list = self.trades(&symbol, limit, &which)?;
                 found += list.len();
                 items.extend(
                     list.iter()
@@ -536,17 +541,7 @@ impl BinanceConnection {
         let (base, quote) = listing.as_ref().map_or((None, None), |l| {
             (Some(l.base.as_str()), Some(l.quote.as_str()))
         });
-        let list: Vec<TradeDto> = decode(
-            self.get(
-                "/api/v3/myTrades",
-                &[
-                    ("symbol", symbol),
-                    ("fromId", &from.to_string()),
-                    ("limit", &limit.to_string()),
-                ],
-            )?,
-            "the trade list",
-        )?;
+        let list = self.trades(symbol, limit, &[("fromId", &from.to_string())])?;
         let more = list.len() >= limit as usize;
         let mut items = list
             .iter()
