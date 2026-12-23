@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::error::Result;
+use crate::error::{BrokerError, ErrorKind, Result};
 use crate::model::capabilities::Capabilities;
 use crate::model::events::EventSink;
 use crate::model::orders::{
-    CancelResult, EditOutcome, EditPreview, FeeSummary, FillFilter, HistoryFilter, OrderChange,
-    OrderPreview, Page, PlacedOrder,
+    CancelResult, EditOutcome, EditPreview, Executions, FeeSummary, FillFilter, HistoryFilter,
+    OrderChange, OrderPreview, Page, PlacedOrder,
 };
 use crate::model::pending::PendingSubmission;
 use crate::model::types::{
@@ -402,6 +402,26 @@ pub trait Connection: Send + Sync {
     ) -> Result<Page<LiveOrder>>;
 
     fn fills(&self, filter: &FillFilter, cursor: Option<&str>) -> Result<Page<LiveFill>>;
+
+    /// The executions of one market that came after the fill `after` (an id this broker gave), or
+    /// from the account's first one with `None`; oldest first, at most `limit` (0 for the
+    /// broker's own page size).
+    ///
+    /// For copying an account's trades into a ledger and keeping the copy current: reading until
+    /// `more` is false, then again after the last id seen, misses nothing and repeats nothing. An
+    /// execution that cannot be read is therefore an error here, never left out. [`Self::fills`]
+    /// is for showing the latest ones.
+    fn executions_after(
+        &self,
+        _product: &ProductId,
+        _after: Option<&str>,
+        _limit: u32,
+    ) -> Result<Executions> {
+        Err(BrokerError::new(
+            ErrorKind::Unsupported,
+            "This broker's full trade history cannot be read from here.",
+        ))
+    }
 
     /// The order placed under `client_id` at or after `since_ms`, if the broker lists one.
     fn find_by_client_id(

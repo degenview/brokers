@@ -4,7 +4,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::types::{
-    AccountId, LiveOrder, OrderId, OrderSize, OrderStatus, ProductId, ProductSpec, Side,
+    AccountId, LiveFill, LiveOrder, OrderId, OrderSize, OrderStatus, ProductId, ProductSpec, Side,
 };
 
 /// A problem the broker found with an order or an edit before it was placed. Shown inline.
@@ -196,6 +196,28 @@ pub struct FillFilter {
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
     pub limit: u32,
+}
+
+/// One execution for keeping books: the fill, and the fee exactly as it was taken.
+///
+/// `fill.fee` is an amount of the quote asset and is zero when the fee could not be put in it. A
+/// ledger needs what really left the account, so the amount and its asset are kept here as the
+/// broker said them.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Execution {
+    pub fill: LiveFill,
+    /// In `fee_asset`; never converted.
+    pub fee_paid: Decimal,
+    /// The asset's ticker as the broker spells it (`BTC`, `BNB`).
+    pub fee_asset: String,
+}
+
+/// Executions of one market, **oldest first**, with none left out between the first and the last.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Executions {
+    pub items: Vec<Execution>,
+    /// There may be later ones: ask again after the last item's `fill.id`.
+    pub more: bool,
 }
 
 /// The account's fee schedule.

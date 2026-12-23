@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::wire::{OrderDto, SymbolDto, TradeDto, parse_decimal};
 use crate::error::{BrokerError, ErrorKind, Result};
+use crate::model::orders::Execution;
 use crate::model::types::{
     ClientOrderId, Liquidity, LiveFill, LiveOrder, OrderDraft, OrderId, OrderKind, OrderSize,
     OrderStatus, OrderType, ProductId, ProductSpec, Restrictions, Side, StopDirection, TimeInForce,
@@ -358,6 +359,24 @@ pub fn fill_from(dto: &TradeDto, base: Option<&str>, quote: Option<&str>) -> Opt
             Liquidity::Taker
         }),
         time_ms: dto.time,
+    })
+}
+
+/// One trade with the fee as Binance took it. `None` when any part of it, the fee included, cannot
+/// be read.
+pub fn execution_from(
+    dto: &TradeDto,
+    base: Option<&str>,
+    quote: Option<&str>,
+) -> Option<Execution> {
+    let fee_paid = parse_decimal(&dto.commission)?;
+    if dto.commission_asset.is_empty() {
+        return None;
+    }
+    Some(Execution {
+        fill: fill_from(dto, base, quote)?,
+        fee_paid,
+        fee_asset: dto.commission_asset.clone(),
     })
 }
 

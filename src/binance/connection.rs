@@ -19,8 +19,8 @@ use crate::http::HttpClient;
 use crate::model::capabilities::{Capabilities, Tradability};
 use crate::model::events::EventSink;
 use crate::model::orders::{
-    CancelResult, EditOutcome, EditPreview, FeeSummary, FillFilter, HistoryFilter, OrderChange,
-    OrderPreview, Page, PlacedOrder,
+    CancelResult, EditOutcome, EditPreview, Executions, FeeSummary, FillFilter, HistoryFilter,
+    OrderChange, OrderPreview, Page, PlacedOrder,
 };
 use crate::model::types::{
     AccountId, AccountKind, AccountRef, Balance, BrokerId, ClientOrderId, LiveFill, LiveOrder,
@@ -367,6 +367,15 @@ impl Connection for BinanceConnection {
 
     fn fills(&self, filter: &FillFilter, cursor: Option<&str>) -> Result<Page<LiveFill>> {
         self.do_fills(filter, cursor)
+    }
+
+    fn executions_after(
+        &self,
+        product: &ProductId,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Executions> {
+        self.do_executions_after(product, after, limit)
     }
 
     fn find_by_client_id(

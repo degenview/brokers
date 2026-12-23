@@ -40,6 +40,7 @@ built from the documentation. Every shape listed under "Inferred" is untested ag
 | Place | `POST /api/v3/order` | Sent once, with `newClientOrderId` and `newOrderRespType=ACK`. |
 | Cancel | `DELETE /api/v3/order` | One request per order. `-2011` is answered by looking the order up. |
 | Read | `GET /api/v3/order`, `/openOrders`, `/allOrders`, `/myTrades` | See "Order ids". |
+| Full trade history | `GET /api/v3/myTrades?fromId=` | `executions_after`: one market, oldest first, a page at a time, from the first trade or after a known one. Needs no order seen in this session. The fee is kept in the asset it was paid in. |
 | Find by client id | `GET /api/v3/order?origClientOrderId=` | Only through `find_submission`, with the market. `find_by_client_id` without a market is refused: Binance cannot search across markets, and "not found" in the markets this session knows would be wrong. |
 | Account stream | WebSocket API `userDataStream.subscribe.signature` | `executionReport` events only. |
 
@@ -76,8 +77,9 @@ until an order in that market is seen.
   time, newest first, for at most the last seven days of it; fills of one order are filtered by time
   here, because `myTrades` does not take an order and a range together.
 * **No paging of history.** Binance returns the latest orders of a market; the cursor is unused and
-  older orders are not reachable.
-* **Fees paid in BNB are shown as 0**, not converted. Fees paid in the quote asset are exact; fees
+  older orders are not reachable. (Trades are: `executions_after` reads all of a market's.)
+* **Fees paid in BNB are shown as 0** in the fills list, not converted (`executions_after` keeps the
+  amount and the asset). Fees paid in the quote asset are exact; fees
   paid in the base asset are converted at the trade's price.
 * Fee and total in a preview are estimates: a market order is priced at the best ask or bid, a stop
   at its limit price, and a limit that crosses the book pays the taker rate.

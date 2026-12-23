@@ -6,18 +6,20 @@
 
 use rust_decimal::Decimal;
 
-use super::connection::{BinanceConnection, CommissionRates, decode};
-use super::mapping::{compound_id, fill_from, order_from, order_params, split_id, translate};
+use super::connection::{BinanceConnection, CommissionRates, decode, unreadable};
+use super::mapping::{
+    compound_id, execution_from, fill_from, order_from, order_params, split_id, translate,
+};
 use super::wire::{OrderDto, PlaceResponse, TradeDto};
 use crate::adapter::Connection;
 use crate::error::{BrokerError, ErrorKind, Result};
 use crate::model::orders::{
-    CancelOutcome, CancelResult, FillFilter, HistoryFilter, OrderPreview, Page, PlacedOrder,
-    Problem,
+    CancelOutcome, CancelResult, Executions, FillFilter, HistoryFilter, OrderPreview, Page,
+    PlacedOrder, Problem,
 };
 use crate::model::types::{
     ClientOrderId, LiveFill, LiveOrder, OrderDraft, OrderId, OrderKind, OrderSize, OrderStatus,
-    Side, TimeInForce,
+    ProductId, Side, TimeInForce,
 };
 
 /// The most Binance lists in one answer, for orders and for trades.
@@ -503,6 +505,62 @@ impl BinanceConnection {
         Ok(Page {
             items,
             next_cursor: None,
+        })
+    }
+
+    /// `myTrades` with `fromId`: the one way Binance gives trades older than a day in order. It
+    /// answers from that trade number on, oldest first, with no time range allowed.
+    pub(super) fn do_executions_after(
+        &self,
+        product: &ProductId,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Executions> {
+        let symbol = product.as_str();
+        let from = match after {
+            None => 0,
+            // Trade numbers are counted per market: one of another market would silently skip some.
+            Some(id) => split_id(id)
+                .filter(|(market, _)| *market == symbol)
+                .and_then(|(_, number)| number.checked_add(1))
+                .ok_or_else(|| {
+                    BrokerError::new(ErrorKind::Invalid, "That is not a trade of this market.")
+                })?,
+        };
+        let limit = if limit == 0 {
+            MAX_PAGE
+        } else {
+            page_size(limit)
+        };
+        let listing = self.listing(symbol);
+        let (base, quote) = listing.as_ref().map_or((None, None), |l| {
+            (Some(l.base.as_str()), Some(l.quote.as_str()))
+        });
+        let list: Vec<TradeDto> = decode(
+            self.get(
+                "/api/v3/myTrades",
+                &[
+                    ("symbol", symbol),
+                    ("fromId", &from.to_string()),
+                    ("limit", &limit.to_string()),
+                ],
+            )?,
+            "the trade list",
+        )?;
+        let more = list.len() >= limit as usize;
+        let mut items = list
+            .iter()
+            .map(|trade| {
+                execution_from(trade, base, quote)
+                    .filter(|_| trade.symbol == symbol && trade.id >= from)
+                    .map(|execution| (trade.id, execution))
+                    .ok_or_else(|| unreadable("the trade list"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        items.sort_by_key(|(id, _)| *id);
+        Ok(Executions {
+            items: items.into_iter().map(|(_, execution)| execution).collect(),
+            more,
         })
     }
 }
