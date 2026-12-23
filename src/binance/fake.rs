@@ -84,6 +84,10 @@ pub struct State {
     pub clock_skew_ms: i64,
     /// Fees are paid in this asset.
     pub fee_asset: String,
+    /// Fail the market information with this HTTP status.
+    pub market_info_status: Option<u16>,
+    /// Leave this field out of every trade.
+    pub trade_without: Option<&'static str>,
     /// Every request, as `METHOD path`.
     pub requests_seen: Vec<String>,
     /// The `timestamp` of every signed request.
@@ -107,6 +111,8 @@ impl Default for State {
             cancel_refused: false,
             clock_skew_ms: 0,
             fee_asset: "BTC".to_owned(),
+            market_info_status: None,
+            trade_without: None,
             requests_seen: Vec::new(),
             timestamps_seen: Vec::new(),
         }
@@ -361,6 +367,11 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             })
             .to_string(),
         ),
+        ("GET", "/api/v3/exchangeInfo") if state.market_info_status.is_some() => {
+            let status = state.market_info_status.unwrap_or(500);
+            let code = if status == 400 { -1121 } else { -1000 };
+            refusal(status, code, "Invalid symbol.")
+        }
         ("GET", "/api/v3/exchangeInfo") => {
             let symbols = match query.get("symbol") {
                 Some(symbol) if symbol != MARKET => Vec::new(),
@@ -527,7 +538,16 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
                 Some(_) => found.truncate(limit),
                 None => drop(found.drain(..found.len().saturating_sub(limit))),
             }
-            let trades: Vec<Value> = found.into_iter().map(trade_json).collect();
+            let trades: Vec<Value> = found
+                .into_iter()
+                .map(|trade| {
+                    let mut json = trade_json(trade);
+                    if let (Some(field), Some(row)) = (state.trade_without, json.as_object_mut()) {
+                        row.remove(field);
+                    }
+                    json
+                })
+                .collect();
             Reply::json(200, Value::Array(trades).to_string())
         }
         _ => refusal(404, -1000, "no such route"),

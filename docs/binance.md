@@ -64,7 +64,9 @@ until an order in that market is seen.
   earlier order may be this one. Client ids are not idempotent at Binance: reusing one of an order
   that is finished is accepted as a new order.
 * `429` and `418` (an address ban) are rate limits, with `Retry-After` kept. The adapter spaces
-  requests 200 ms apart; the weights are not tracked.
+  requests 200 ms apart; the weights are not tracked. A `myTrades` page weighs 20, so pages asked for
+  back to back would take the whole 6000 a minute that orders share: a caller copying a history with
+  `executions_after` should leave about a second between pages.
 * `-2015`, `-2014`, `-2008` and `-1022` are authentication errors whatever the status Binance gave
   them, and the message says which of the key or the secret to check without echoing either.
 

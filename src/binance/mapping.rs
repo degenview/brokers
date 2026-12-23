@@ -346,30 +346,39 @@ pub fn fill_from(dto: &TradeDto, base: Option<&str>, quote: Option<&str>) -> Opt
         Decimal::ZERO
     };
     Some(LiveFill {
-        id: compound_id(&dto.symbol, dto.id),
-        order_id: OrderId::new(compound_id(&dto.symbol, dto.order_id)),
+        id: compound_id(&dto.symbol, dto.id.unwrap_or_default()),
+        order_id: OrderId::new(compound_id(&dto.symbol, dto.order_id.unwrap_or_default())),
         product: ProductId::new(&dto.symbol),
-        side: if dto.is_buyer { Side::Buy } else { Side::Sell },
+        side: if dto.is_buyer.unwrap_or_default() {
+            Side::Buy
+        } else {
+            Side::Sell
+        },
         price,
         size,
         fee,
-        liquidity: Some(if dto.is_maker {
+        liquidity: Some(if dto.is_maker.unwrap_or_default() {
             Liquidity::Maker
         } else {
             Liquidity::Taker
         }),
-        time_ms: dto.time,
+        time_ms: dto.time.unwrap_or_default(),
     })
 }
 
-/// One trade with the fee as Binance took it. `None` when any part of it, the fee included, cannot
-/// be read.
+/// One trade with the fee as Binance took it. `None` when any part of it is missing or cannot be
+/// read: [`fill_from`] shows such a row as best it can, a ledger must not.
 pub fn execution_from(
     dto: &TradeDto,
     base: Option<&str>,
     quote: Option<&str>,
 ) -> Option<Execution> {
     let fee_paid = parse_decimal(&dto.commission)?;
+    dto.id
+        .and(dto.order_id)
+        .and(dto.time)
+        .and(dto.is_buyer)
+        .and(dto.is_maker)?;
     if dto.commission_asset.is_empty() {
         return None;
     }

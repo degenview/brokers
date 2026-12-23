@@ -200,8 +200,8 @@ pub struct FillFilter {
 
 /// One execution for keeping books: the fill, and the fee exactly as it was taken.
 ///
-/// `fill.fee` is an amount of the quote asset and is zero when the fee could not be put in it. A
-/// ledger needs what really left the account, so the amount and its asset are kept here as the
+/// `fill.fee` is an amount of the quote asset and is zero when the fee could not be put in it: a fee
+/// in a third asset, or any fee in a market the broker no longer describes. A ledger needs what really left the account, so the amount and its asset are kept here as the
 /// broker said them.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Execution {

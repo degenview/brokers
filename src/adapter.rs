@@ -411,6 +411,9 @@ pub trait Connection: Send + Sync {
     /// `more` is false, then again after the last id seen, misses nothing and repeats nothing. An
     /// execution that cannot be read is therefore an error here, never left out. [`Self::fills`]
     /// is for showing the latest ones.
+    ///
+    /// Reading a long history is many heavy requests against the limit that orders share. Leave
+    /// about a second between pages, and wait as told after a `RateLimited`.
     fn executions_after(
         &self,
         _product: &ProductId,

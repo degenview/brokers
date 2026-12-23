@@ -537,7 +537,7 @@ impl BinanceConnection {
         } else {
             page_size(limit)
         };
-        let listing = self.listing(symbol);
+        let listing = self.listing_or_unlisted(symbol)?;
         let (base, quote) = listing.as_ref().map_or((None, None), |l| {
             (Some(l.base.as_str()), Some(l.quote.as_str()))
         });
@@ -547,8 +547,9 @@ impl BinanceConnection {
             .iter()
             .map(|trade| {
                 execution_from(trade, base, quote)
-                    .filter(|_| trade.symbol == symbol && trade.id >= from)
-                    .map(|execution| (trade.id, execution))
+                    .zip(trade.id)
+                    .filter(|(_, id)| trade.symbol == symbol && *id >= from)
+                    .map(|(execution, id)| (id, execution))
                     .ok_or_else(|| unreadable("the trade list"))
             })
             .collect::<Result<Vec<_>>>()?;

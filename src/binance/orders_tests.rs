@@ -739,3 +739,49 @@ fn a_trade_of_another_market_is_no_place_to_continue_from() {
     }
     assert!(trade_queries(&fake, "/api/v3/myTrades").is_empty());
 }
+
+#[test]
+fn an_execution_with_a_part_missing_is_an_error_not_a_made_up_row() {
+    let fake = FakeBinance::start();
+    let connection = connect(&fake);
+    let id = place(connection.as_ref(), "a");
+    fake.set_order(id.as_str(), "FILLED", "0.001");
+    for field in [
+        "id",
+        "orderId",
+        "price",
+        "qty",
+        "commission",
+        "commissionAsset",
+        "time",
+        "isBuyer",
+        "isMaker",
+    ] {
+        fake.with_state(|s| s.trade_without = Some(field));
+        let answer = executions_after(connection.as_ref(), None, 0);
+        assert!(answer.is_err(), "without {field}");
+    }
+    fake.with_state(|s| s.trade_without = None);
+    assert!(executions_after(connection.as_ref(), None, 0).is_ok());
+}
+
+#[test]
+fn a_fee_is_not_reported_as_nothing_because_the_market_could_not_be_looked_up() {
+    let fake = FakeBinance::start();
+    let id = place(connect(&fake).as_ref(), "a");
+    fake.set_order(id.as_str(), "FILLED", "0.001");
+
+    // Binance could not be asked: the page is refused, and right once it can be.
+    fake.with_state(|s| s.market_info_status = Some(503));
+    let connection = connect(&fake);
+    assert!(executions_after(connection.as_ref(), None, 0).is_err());
+    fake.with_state(|s| s.market_info_status = None);
+    let page = executions_after(connection.as_ref(), None, 0).unwrap();
+    assert_eq!(page.items[0].fill.fee, d("0.09"), "0.000001 BTC at 90000");
+
+    // Binance no longer has the market: its trades are still read, with the fee as it was taken.
+    fake.with_state(|s| s.market_info_status = Some(400));
+    let page = executions_after(connect(&fake).as_ref(), None, 0).unwrap();
+    assert_eq!(page.items[0].fee_paid, d("0.000001"));
+    assert_eq!(page.items[0].fee_asset, "BTC");
+}

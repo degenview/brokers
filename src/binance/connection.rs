@@ -32,6 +32,8 @@ use crate::secret::Credentials;
 
 /// How many markets are remembered as ones the account has traded in this session.
 const ACTIVE_MARKETS: usize = 10;
+/// Binance's code for a market it does not have.
+const INVALID_SYMBOL: &str = "-1121";
 
 /// The account's commission rates, as fractions.
 #[derive(Clone, Copy, Debug)]
@@ -214,6 +216,24 @@ impl BinanceConnection {
         }
         self.product(&ProductId::new(symbol)).ok()?;
         lock(&self.listings).get(symbol).cloned()
+    }
+
+    /// As [`Self::listing`], but `None` only when Binance answered that it does not offer the market.
+    /// Not being able to ask is an error: what is worked out from the assets would be wrong for good.
+    pub(super) fn listing_or_unlisted(&self, symbol: &str) -> Result<Option<Listing>> {
+        if let Some(known) = lock(&self.listings).get(symbol) {
+            return Ok(Some(known.clone()));
+        }
+        match self.product(&ProductId::new(symbol)) {
+            Ok(_) => Ok(lock(&self.listings).get(symbol).cloned()),
+            Err(error)
+                if error.kind == ErrorKind::Unsupported
+                    || error.code.as_deref() == Some(INVALID_SYMBOL) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn read_account(&self) -> Result<AccountDto> {
