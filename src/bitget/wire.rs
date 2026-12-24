@@ -256,6 +256,20 @@ mod tests {
     }
 
     #[test]
+    fn every_spelling_of_a_read_only_key_is_one() {
+        let info = |perm: &str| AccountInfo {
+            perm_type: perm.to_owned(),
+            ..AccountInfo::default()
+        };
+        for perm in ["read_only", "read-only", "readonly"] {
+            assert!(info(perm).read_only(), "{perm}");
+        }
+        for perm in ["read_and_write", "read-and-write", ""] {
+            assert!(!info(perm).read_only(), "{perm}");
+        }
+    }
+
+    #[test]
     fn scientific_and_absent_decimals() {
         assert_eq!(parse_decimal("1e-06"), Some(Decimal::new(1, 6)));
         assert_eq!(parse_decimal(""), None);
