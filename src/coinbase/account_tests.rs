@@ -221,10 +221,10 @@ fn an_account_still_reconciles_its_own_records() {
     });
     let runtime = start(&a, &journal);
     wait_live(&runtime);
+    // The journal is closed first and the snapshot published after it, so wait for both.
     wait_until("the record to be found and closed", || {
-        journal.unresolved(BROKER).unwrap().is_empty()
+        journal.unresolved(BROKER).unwrap().is_empty() && runtime.snapshot().pending.is_empty()
     });
-    assert!(runtime.snapshot().pending.is_empty());
     runtime.stop();
 }
 
