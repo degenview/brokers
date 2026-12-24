@@ -197,3 +197,55 @@ fn fills_are_read_with_their_fee_in_the_quote_asset() {
         assert_eq!(page.items[0].order_id, id);
     }
 }
+
+#[test]
+fn an_error_that_is_not_a_known_refusal_leaves_the_order_unknown() {
+    let fake = FakeBitget::start();
+    let connection = connect(&fake);
+    for (code, expected) in [
+        ("40200", ErrorKind::OutcomeUnknown),
+        ("40762", ErrorKind::Rejected),
+    ] {
+        fake.with_state(|s| s.fail_create = Some(code.to_owned()));
+        let error = connection
+            .place(&limit(), &ClientOrderId::new(CLIENT))
+            .unwrap_err();
+        assert_eq!(error.kind, expected, "{code}");
+    }
+}
+
+#[test]
+fn an_order_is_found_in_history_when_this_computers_clock_is_ahead() {
+    let fake = FakeBitget::start();
+    fake.with_state(|s| {
+        s.clock_skew_ms = -3_600_000;
+        s.miss_client_lookup = true;
+        let mut order = old_order(1, 0);
+        order.client = CLIENT.replace('-', "");
+        order.created_ms -= 3_600_000;
+        s.orders = vec![order];
+    });
+    let connection = connect(&fake);
+    let sent_ms = crate::adapter::Clock::now_ms(&crate::adapter::SystemClock);
+    let found = connection.find_by_client_id(&ClientOrderId::new(CLIENT), sent_ms);
+    assert!(found.unwrap().is_some());
+}
+
+#[test]
+fn an_open_order_that_cannot_be_read_is_not_reported_as_never_placed() {
+    let fake = FakeBitget::start();
+    fake.with_state(|s| {
+        s.miss_client_lookup = true;
+        let mut order = old_order(1, 0);
+        order.client = CLIENT.replace('-', "");
+        order.status = "live".to_owned();
+        order.side = String::new();
+        s.orders = vec![order];
+    });
+    let connection = connect(&fake);
+    assert!(
+        connection
+            .find_by_client_id(&ClientOrderId::new(CLIENT), 0)
+            .is_err()
+    );
+}

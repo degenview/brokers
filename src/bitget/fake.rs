@@ -100,6 +100,10 @@ pub struct State {
     pub can_withdraw: bool,
     /// The account is a Classic account.
     pub classic_account: bool,
+    /// Answer the next create with HTTP 400 and this code, having created nothing.
+    pub fail_create: Option<String>,
+    /// Find no order by its client id in `order-info`, as a lagging lookup would.
+    pub miss_client_lookup: bool,
     /// Refuse every cancel as "order does not exist", whatever the order is.
     pub cancel_refused: bool,
     /// Announce each order the REST calls create, change or cancel on the fake stream.
@@ -125,6 +129,8 @@ impl Default for State {
             next_id: 0,
             drop_reply_after_create: false,
             refuse_create: false,
+            fail_create: None,
+            miss_client_lookup: false,
             rate_limit_next: 0,
             revoked: false,
             view_only_key: false,
@@ -439,7 +445,8 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
         ("GET", "/api/v3/trade/order-info") => {
             let found = state.orders.iter().find(|o| {
                 value_of(&params, "orderId").is_some_and(|id| id == o.id.to_string())
-                    || value_of(&params, "clientOid").is_some_and(|id| id == o.client)
+                    || value_of(&params, "clientOid")
+                        .is_some_and(|id| id == o.client && !state.miss_client_lookup)
             });
             match found {
                 Some(order) => success(&order_json(order)),
@@ -491,6 +498,9 @@ fn create(state: &mut State, body: &Value) -> Reply {
     if state.refuse_create {
         state.refuse_create = false;
         return refusal("25202", "Insufficient balance");
+    }
+    if let Some(code) = state.fail_create.take() {
+        return refusal(&code, "Server upgrade");
     }
     let client = text(body, "clientOid");
     if client.len() > 32 {

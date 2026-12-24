@@ -24,7 +24,7 @@ pub fn symbol_of(text: &str) -> Option<String> {
         .chars()
         .filter(|c| !matches!(c, '/' | '-'))
         .collect();
-    (upper.len() >= 5 && upper.chars().all(|c| c.is_ascii_alphanumeric())).then_some(upper)
+    (upper.len() >= 4 && upper.chars().all(|c| c.is_ascii_alphanumeric())).then_some(upper)
 }
 
 /// Whether `id` is a dashed UUID (`8-4-4-4-12` hex digits).

@@ -8,6 +8,7 @@
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 use super::connection::{BitgetConnection, Rates, decode, unreadable};
 use super::mapping::{CATEGORY, fill_from, live_order, order_body, wire_client_id};
@@ -427,6 +428,11 @@ impl BitgetConnection {
 
     /// Every open spot order, page by page.
     pub(super) fn do_open_orders(&self) -> Result<Vec<LiveOrder>> {
+        Ok(self.open_rows()?.iter().filter_map(live_order).collect())
+    }
+
+    /// The open orders as Bitget sent them, readable or not.
+    fn open_rows(&self) -> Result<Vec<OrderDto>> {
         let size = MAX_PAGE.to_string();
         let mut orders = Vec::new();
         let mut cursor = String::new();
@@ -436,8 +442,9 @@ impl BitgetConnection {
                 query.push(("cursor", &cursor));
             }
             let page: Paged<OrderDto> = self.page(OPEN_ORDERS, &query)?;
-            orders.extend(page.list.iter().filter_map(live_order));
-            if !more(page.list.len(), MAX_PAGE, &page.cursor, &cursor) {
+            let rows = page.list.len();
+            orders.extend(page.list);
+            if !more(rows, MAX_PAGE, &page.cursor, &cursor) {
                 return Ok(orders);
             }
             cursor = page.cursor;
@@ -539,15 +546,16 @@ impl BitgetConnection {
             Err(error) if error.kind == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let open = self.do_open_orders()?;
-        if let Some(found) = open
-            .into_iter()
-            .find(|order| order.client_id.as_ref() == Some(client_id))
-        {
-            return Ok(Some(found));
+        // A row with this id that cannot be read is still the order: never "not there".
+        if let Some(dto) = self.open_rows()?.iter().find(|dto| dto.client_oid == wire) {
+            return live_order(dto)
+                .map(Some)
+                .ok_or_else(|| unreadable("an order"));
         }
-        let (start, mut position) =
-            self.range(Some(since_ms.saturating_sub(LOOKBACK_MS)), None, None)?;
+        // `since_ms` is this computer's time; the history is asked in Bitget's, which may differ.
+        let skew = self.api.signer().server_now_ms() - self.clock.now_ms();
+        let since = since_ms.saturating_add(skew).saturating_sub(LOOKBACK_MS);
+        let (start, mut position) = self.range(Some(since), None, None)?;
         for _ in 0..MAX_PAGES {
             let (rows, next) =
                 self.window_page::<OrderDto>(HISTORY, &[], start, MAX_PAGE, position)?;
@@ -628,6 +636,9 @@ impl BitgetConnection {
             .collect();
         let (rows, next) =
             self.window_page::<FillDto>(FILLS, &extra, start, page_size(filter.limit), position)?;
+        // Each market is looked up once a page: one that cannot be found is not asked about again
+        // for every trade in it.
+        let mut listings = HashMap::new();
         let mut items: Vec<LiveFill> = rows
             .iter()
             .filter(|dto| {
@@ -637,7 +648,9 @@ impl BitgetConnection {
                     .is_none_or(|p| p.as_str() == dto.symbol)
             })
             .filter_map(|dto| {
-                let listing = self.listing_of(&dto.symbol);
+                let listing = listings
+                    .entry(dto.symbol.clone())
+                    .or_insert_with(|| self.listing_of(&dto.symbol));
                 fill_from(
                     dto,
                     listing.as_ref().map(|l| l.base.as_str()),

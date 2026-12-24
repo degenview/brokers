@@ -92,6 +92,14 @@ impl Api {
             });
         let error = match known {
             Some(known) => known,
+            // Bitget sends its errors with HTTP 400, faults among them. A code this adapter does
+            // not know as a refusal leaves an order's fate open, so the person does not send it
+            // again while it may be live.
+            None if write && error.kind == ErrorKind::Rejected => BrokerError {
+                kind: ErrorKind::OutcomeUnknown,
+                user_text: "Bitget answered the request with an error that does not say whether it was carried out.".to_owned(),
+                ..error
+            },
             // A bare 404 is not an answer about an order (a wrong path), so never "no such order".
             None if error.kind == ErrorKind::NotFound => BrokerError {
                 kind: ErrorKind::Invalid,
@@ -175,8 +183,8 @@ fn echo(msg: &str) -> String {
 /// Codes that say the request was refused before anything was carried out: bad parameters, a price
 /// or size off the market's rules, not enough balance, a market that cannot be traded.
 const REFUSALS: &[i64] = &[
-    12_001, 25_100, 25_101, 25_102, 25_202, 25_203, 25_207, 25_244, 40_017, 40_034, 40_304, 43_012,
-    45_110,
+    12_001, 25_100, 25_101, 25_102, 25_202, 25_203, 25_207, 25_244, 40_017, 40_034, 40_304, 40_762,
+    43_012, 45_110,
 ];
 
 /// Codes that say the order is not there.

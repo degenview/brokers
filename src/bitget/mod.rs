@@ -89,6 +89,8 @@ mod tests {
             resolve("binance", "BTCUSDT"),
             ProductResolution::OtherSource { expected: "bitget" }
         );
+        // The shortest market Bitget lists.
+        assert_ne!(resolve("bitget", "BTCU"), ProductResolution::Unrecognised);
         for symbol in ["BTC", "BTCUSDT.P", "", "BTC USDT"] {
             assert_eq!(
                 resolve("bitget", symbol),
