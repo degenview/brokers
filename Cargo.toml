@@ -3,7 +3,7 @@ name = "degenview-brokers"
 version = "0.13.0"
 edition = "2024"
 rust-version = "1.95"
-description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca (US stocks and ETFs), Bitvavo spot, Robinhood crypto, Bitpanda Fusion, Bybit and BingX spot."
+description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca (US stocks and ETFs), Bitvavo spot, Robinhood crypto, Bitpanda Fusion, Bybit, BingX and Bitget spot."
 license = "GPL-3.0-only"
 repository = "https://github.com/degenview/brokers"
 readme = "README.md"
@@ -13,7 +13,7 @@ categories = ["api-bindings", "finance"]
 include = ["/src", "/docs", "/README.md", "/LICENSE", "/Cargo.toml"]
 
 [features]
-default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo", "robinhood", "bitpanda", "bybit", "bingx"]
+default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo", "robinhood", "bitpanda", "bybit", "bingx", "bitget"]
 # The Coinbase Advanced Trade adapter (spot).
 coinbase = []
 # The Binance spot adapter (api.binance.com, HMAC keys).
@@ -34,6 +34,8 @@ bitpanda = []
 bybit = []
 # The BingX spot adapter (open-api.bingx.com, API key and secret; its account stream is gzip-compressed).
 bingx = ["dep:flate2"]
+# The Bitget spot adapter (api.bitget.com, Unified Trading Account; key, secret and passphrase).
+bitget = []
 # A loopback mock exchange and the shared conformance scenarios, for this crate's tests and for
 # the application's. Never enable it in a shipped build.
 testing = []
@@ -79,6 +81,10 @@ required-features = ["testing", "bybit"]
 [[example]]
 name = "bingx_mock"
 required-features = ["testing", "bingx"]
+
+[[example]]
+name = "bitget_mock"
+required-features = ["testing", "bitget"]
 
 [[example]]
 name = "bybit_testnet"
