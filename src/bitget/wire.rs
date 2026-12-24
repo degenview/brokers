@@ -53,11 +53,24 @@ pub fn parse_ms(text: &str) -> i64 {
 pub struct AccountInfo {
     #[serde(deserialize_with = "text")]
     pub user_id: String,
-    /// `read-only` or `read-and-write`.
+    /// `read_only` or `read_and_write` as sent; Bitget's pages write them with hyphens, and demo
+    /// keys may say `readonly`. See [`AccountInfo::read_only`].
     #[serde(deserialize_with = "text")]
     pub perm_type: String,
     /// `uta_mgt`, `uta_trade`, `withdraw`, ...
     pub permissions: Vec<String>,
+}
+
+impl AccountInfo {
+    /// Whether the key may only read, in any spelling of it.
+    pub fn read_only(&self) -> bool {
+        let letters: String = self
+            .perm_type
+            .chars()
+            .filter(char::is_ascii_alphabetic)
+            .collect();
+        letters.eq_ignore_ascii_case("readonly")
+    }
 }
 
 /// `GET /api/v3/account/settings`.

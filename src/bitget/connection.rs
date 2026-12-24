@@ -153,7 +153,7 @@ impl BitgetConnection {
 
         let has = |name: &str| info.permissions.iter().any(|p| p == name);
         let stated = !info.permissions.is_empty();
-        let read_only = info.perm_type.eq_ignore_ascii_case("read-only");
+        let read_only = info.read_only();
         let session = Session {
             permissions: Permissions {
                 can_view: true,

@@ -410,7 +410,7 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             }
             success(&json!({
                 "userId": USER_ID, "permissions": permissions,
-                "permType": if state.view_only_key { "read-only" } else { "read-and-write" }
+                "permType": if state.view_only_key { "read_only" } else { "read_and_write" }
             }))
         }
         ("GET", "/api/v3/account/settings") if state.classic_account => {
