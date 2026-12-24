@@ -654,3 +654,134 @@ fn an_account_without_a_number_is_refused_rather_than_given_a_shared_one() {
         .unwrap();
     assert_eq!(error.kind, ErrorKind::Invalid);
 }
+
+fn executions_after(
+    connection: &dyn Connection,
+    after: Option<&str>,
+    limit: u32,
+) -> crate::error::Result<crate::model::orders::Executions> {
+    connection.executions_after(&ProductId::new("BTCUSDT"), after, limit)
+}
+
+#[test]
+fn every_execution_is_read_oldest_first_by_a_connection_that_never_saw_the_market() {
+    let fake = FakeBinance::start();
+    let id = place(connect(&fake).as_ref(), "a");
+    for filled in ["0.0002", "0.0004", "0.0006", "0.0008", "0.001"] {
+        fake.set_order(id.as_str(), "OPEN", filled);
+    }
+    // A new session knows of no market: the latest-fills list is empty, the history is not.
+    let connection = connect(&fake);
+    let latest = connection.fills(&FillFilter::default(), None).unwrap();
+    assert!(latest.items.is_empty());
+
+    let mut seen: Vec<String> = Vec::new();
+    loop {
+        let page =
+            executions_after(connection.as_ref(), seen.last().map(String::as_str), 2).unwrap();
+        seen.extend(page.items.iter().map(|e| e.fill.id.clone()));
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 5);
+    let numbers: Vec<i64> = seen
+        .iter()
+        .map(|id| id.rsplit(':').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+
+    // Nothing new, then only what is new.
+    let last = seen.last().unwrap();
+    let page = executions_after(connection.as_ref(), Some(last), 0).unwrap();
+    assert!(page.items.is_empty() && !page.more);
+    let id = place(connection.as_ref(), "b");
+    fake.set_order(id.as_str(), "FILLED", "0.001");
+    let page = executions_after(connection.as_ref(), Some(last), 0).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].fill.order_id, id);
+    for query in trade_queries(&fake, "/api/v3/myTrades") {
+        assert!(!query.contains("startTime"), "{query}");
+    }
+}
+
+#[test]
+fn an_execution_keeps_the_fee_in_the_asset_it_was_paid_in() {
+    let fake = FakeBinance::start();
+    let connection = connect(&fake);
+    fake.with_state(|s| s.fee_asset = "BNB".to_owned());
+    let id = place(connection.as_ref(), "a");
+    fake.set_order(id.as_str(), "FILLED", "0.001");
+    let page = executions_after(connection.as_ref(), None, 0).unwrap();
+    assert_eq!(page.items[0].fee_asset, "BNB");
+    assert_eq!(page.items[0].fee_paid, d("0.000001"));
+    assert_eq!(page.items[0].fill.fee, Decimal::ZERO);
+}
+
+#[test]
+fn a_history_with_an_execution_that_cannot_be_read_is_an_error_not_a_gap() {
+    let fake = FakeBinance::start();
+    let connection = connect(&fake);
+    let id = place(connection.as_ref(), "a");
+    fake.set_order(id.as_str(), "OPEN", "0.0004");
+    fake.set_order(id.as_str(), "FILLED", "0.001");
+    fake.with_state(|s| s.trades[0].price = "?".to_owned());
+    assert!(executions_after(connection.as_ref(), None, 0).is_err());
+}
+
+#[test]
+fn a_trade_of_another_market_is_no_place_to_continue_from() {
+    let fake = FakeBinance::start();
+    let connection = connect(&fake);
+    for after in ["ETHUSDT:1", "1", ""] {
+        let error = executions_after(connection.as_ref(), Some(after), 0).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{after}");
+    }
+    assert!(trade_queries(&fake, "/api/v3/myTrades").is_empty());
+}
+
+#[test]
+fn an_execution_with_a_part_missing_is_an_error_not_a_made_up_row() {
+    let fake = FakeBinance::start();
+    let connection = connect(&fake);
+    let id = place(connection.as_ref(), "a");
+    fake.set_order(id.as_str(), "FILLED", "0.001");
+    for field in [
+        "id",
+        "orderId",
+        "price",
+        "qty",
+        "commission",
+        "commissionAsset",
+        "time",
+        "isBuyer",
+        "isMaker",
+    ] {
+        fake.with_state(|s| s.trade_without = Some(field));
+        let answer = executions_after(connection.as_ref(), None, 0);
+        assert!(answer.is_err(), "without {field}");
+    }
+    fake.with_state(|s| s.trade_without = None);
+    assert!(executions_after(connection.as_ref(), None, 0).is_ok());
+}
+
+#[test]
+fn a_fee_is_not_reported_as_nothing_because_the_market_could_not_be_looked_up() {
+    let fake = FakeBinance::start();
+    let id = place(connect(&fake).as_ref(), "a");
+    fake.set_order(id.as_str(), "FILLED", "0.001");
+
+    // Binance could not be asked: the page is refused, and right once it can be.
+    fake.with_state(|s| s.market_info_status = Some(503));
+    let connection = connect(&fake);
+    assert!(executions_after(connection.as_ref(), None, 0).is_err());
+    fake.with_state(|s| s.market_info_status = None);
+    let page = executions_after(connection.as_ref(), None, 0).unwrap();
+    assert_eq!(page.items[0].fill.fee, d("0.09"), "0.000001 BTC at 90000");
+
+    // Binance no longer has the market: its trades are still read, with the fee as it was taken.
+    fake.with_state(|s| s.market_info_status = Some(400));
+    let page = executions_after(connect(&fake).as_ref(), None, 0).unwrap();
+    assert_eq!(page.items[0].fee_paid, d("0.000001"));
+    assert_eq!(page.items[0].fee_asset, "BTC");
+}

@@ -129,15 +129,15 @@ pub struct PlaceResponse {
 #[serde(default, rename_all = "camelCase")]
 pub struct TradeDto {
     pub symbol: String,
-    pub id: i64,
-    pub order_id: i64,
+    pub id: Option<i64>,
+    pub order_id: Option<i64>,
     pub price: String,
     pub qty: String,
     pub commission: String,
     pub commission_asset: String,
-    pub time: i64,
-    pub is_buyer: bool,
-    pub is_maker: bool,
+    pub time: Option<i64>,
+    pub is_buyer: Option<bool>,
+    pub is_maker: Option<bool>,
 }
 
 #[cfg(test)]

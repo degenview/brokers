@@ -188,6 +188,10 @@ pub fn run_all(fresh: impl Fn() -> Box<dyn Exchange>) {
         ),
         ("place, partial fill, fill", place_partial_fill_fill),
         (
+            "executions are read in order, without a gap or a repeat",
+            executions_are_read_in_order_without_a_gap_or_a_repeat,
+        ),
+        (
             "duplicate and stale stream events",
             duplicate_and_stale_stream_events,
         ),
@@ -310,6 +314,57 @@ fn place_partial_fill_fill(exchange: &dyn Exchange) {
         "one notice per event"
     );
     assert!(f.snapshot().working_orders().next().is_none());
+    f.runtime.stop();
+}
+
+/// For a broker that offers `executions_after`; the others must say `Unsupported`.
+fn executions_are_read_in_order_without_a_gap_or_a_repeat(exchange: &dyn Exchange) {
+    let f = Fixture::start(exchange);
+    f.wait_live();
+    let product = exchange.draft().product;
+    let read = |after: Option<String>, limit| {
+        f.runtime
+            .executions_after(product.clone(), after, limit)
+            .wait()
+    };
+    match read(None, 0) {
+        Err(error) => {
+            assert_eq!(error.kind, ErrorKind::Unsupported);
+            f.runtime.stop();
+            return;
+        }
+        Ok(page) => assert!(page.items.is_empty() && !page.more, "nothing traded yet"),
+    }
+    let id = f.place();
+    exchange.change_order(&id, "OPEN", "0.0002", false);
+    exchange.change_order(&id, "OPEN", "0.0005", false);
+    exchange.change_order(&id, "FILLED", "0.001", false);
+
+    let whole = read(None, 0).expect("the whole history");
+    assert!(!whole.more);
+    let sizes: Vec<String> = whole
+        .items
+        .iter()
+        .map(|e| e.fill.size.normalize().to_string())
+        .collect();
+    assert_eq!(sizes, ["0.0002", "0.0003", "0.0005"], "oldest first");
+
+    // One at a time, each page starting after the last: the same list.
+    let mut paged = Vec::new();
+    loop {
+        let after = paged
+            .last()
+            .map(|e: &crate::model::orders::Execution| e.fill.id.clone());
+        let page = read(after, 1).expect("a page of the history");
+        assert!(page.items.len() <= 1, "the limit is kept");
+        let done = !page.more;
+        paged.extend(page.items);
+        assert!(paged.len() <= whole.items.len(), "nothing is repeated");
+        if done {
+            break;
+        }
+    }
+    assert_eq!(paged, whole.items);
     f.runtime.stop();
 }
 

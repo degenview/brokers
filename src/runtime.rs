@@ -22,8 +22,8 @@ use crate::error::{BrokerError, ErrorKind, Result};
 use crate::model::capabilities::Capabilities;
 use crate::model::events::{EventSink, StreamEvent};
 use crate::model::orders::{
-    CancelOutcome, CancelResult, EditOutcome, EditPreview, EditWorld, FeeSummary, FillFilter,
-    HistoryFilter, OrderChange, OrderFingerprint, OrderPreview, Page, PlacedOrder,
+    CancelOutcome, CancelResult, EditOutcome, EditPreview, EditWorld, Executions, FeeSummary,
+    FillFilter, HistoryFilter, OrderChange, OrderFingerprint, OrderPreview, Page, PlacedOrder,
 };
 use crate::model::pending::{PendingJournal, PendingSubmission, new_client_order_id};
 use crate::model::quotes::QuoteBoard;
@@ -352,6 +352,7 @@ enum Command {
     ),
     History(HistoryFilter, Option<String>, Reply<Page<LiveOrder>>),
     Fills(FillFilter, Option<String>, Reply<Page<LiveFill>>),
+    ExecutionsAfter(ProductId, Option<String>, u32, Reply<Executions>),
     Quote(ProductId, Reply<Quote>),
     Product(ProductId, Reply<ProductSpec>),
     Refresh,
@@ -503,6 +504,18 @@ impl BrokerRuntime {
 
     pub fn fills(&self, filter: FillFilter, cursor: Option<String>) -> Pending<Page<LiveFill>> {
         self.ask(|reply| Command::Fills(filter, cursor, reply))
+    }
+
+    /// One page of a market's executions, oldest first: see
+    /// [`Connection::executions_after`](crate::adapter::Connection::executions_after). Each page is
+    /// a request of its own, so orders are not kept waiting behind a long history.
+    pub fn executions_after(
+        &self,
+        product: ProductId,
+        after: Option<String>,
+        limit: u32,
+    ) -> Pending<Executions> {
+        self.ask(|reply| Command::ExecutionsAfter(product, after, limit, reply))
     }
 
     pub fn quote(&self, product: ProductId) -> Pending<Quote> {
@@ -1394,6 +1407,11 @@ impl Worker {
             }
             Command::Fills(filter, cursor, reply) => {
                 let result = self.with_connection(|c| c.fills(&filter, cursor.as_deref()));
+                self.answer(&reply, result);
+            }
+            Command::ExecutionsAfter(product, after, limit, reply) => {
+                let result =
+                    self.with_connection(|c| c.executions_after(&product, after.as_deref(), limit));
                 self.answer(&reply, result);
             }
             Command::Quote(product, reply) => {

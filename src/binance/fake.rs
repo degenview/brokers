@@ -84,6 +84,10 @@ pub struct State {
     pub clock_skew_ms: i64,
     /// Fees are paid in this asset.
     pub fee_asset: String,
+    /// Fail the market information with this HTTP status.
+    pub market_info_status: Option<u16>,
+    /// Leave this field out of every trade.
+    pub trade_without: Option<&'static str>,
     /// Every request, as `METHOD path`.
     pub requests_seen: Vec<String>,
     /// The `timestamp` of every signed request.
@@ -107,6 +111,8 @@ impl Default for State {
             cancel_refused: false,
             clock_skew_ms: 0,
             fee_asset: "BTC".to_owned(),
+            market_info_status: None,
+            trade_without: None,
             requests_seen: Vec::new(),
             timestamps_seen: Vec::new(),
         }
@@ -361,6 +367,11 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             })
             .to_string(),
         ),
+        ("GET", "/api/v3/exchangeInfo") if state.market_info_status.is_some() => {
+            let status = state.market_info_status.unwrap_or(500);
+            let code = if status == 400 { -1121 } else { -1000 };
+            refusal(status, code, "Invalid symbol.")
+        }
         ("GET", "/api/v3/exchangeInfo") => {
             let symbols = match query.get("symbol") {
                 Some(symbol) if symbol != MARKET => Vec::new(),
@@ -512,11 +523,30 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
         ("GET", "/api/v3/myTrades") => {
             let symbol = query.get("symbol").cloned().unwrap_or_default();
             let order = query.get("orderId").and_then(|n| n.parse::<i64>().ok());
-            let trades: Vec<Value> = state
+            let number = |key: &str| query.get(key).and_then(|n| n.parse::<i64>().ok());
+            let from = number("fromId");
+            let limit = number("limit").map_or(500, |n| n.clamp(1, 1000)) as usize;
+            let mut found: Vec<&FakeTrade> = state
                 .trades
                 .iter()
                 .filter(|t| t.symbol == symbol && order.is_none_or(|n| n == t.order_id))
-                .map(trade_json)
+                .filter(|t| from.is_none_or(|n| t.id >= n))
+                .collect();
+            // Oldest first either way: from a trade number on, or else the latest ones.
+            found.sort_by_key(|t| t.id);
+            match from {
+                Some(_) => found.truncate(limit),
+                None => drop(found.drain(..found.len().saturating_sub(limit))),
+            }
+            let trades: Vec<Value> = found
+                .into_iter()
+                .map(|trade| {
+                    let mut json = trade_json(trade);
+                    if let (Some(field), Some(row)) = (state.trade_without, json.as_object_mut()) {
+                        row.remove(field);
+                    }
+                    json
+                })
                 .collect();
             Reply::json(200, Value::Array(trades).to_string())
         }
