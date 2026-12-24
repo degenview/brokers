@@ -31,8 +31,6 @@ use crate::net::Network;
 use crate::scrub::Scrubber;
 use crate::ws::{self, Backoff, Health};
 
-pub(super) const WS_URL: &str = "wss://ws.bitget.com/v3/ws/private";
-
 /// The longest reason that is shown for a dropped connection.
 const REASON_LIMIT: usize = 200;
 

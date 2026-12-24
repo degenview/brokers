@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::BASE_URL;
+use super::Environment;
 use super::api::Api;
-use super::descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_PASSPHRASE, FIELD_SECRET_KEY, ID};
+use super::descriptor::{FIELD_API_KEY, FIELD_PASSPHRASE, FIELD_SECRET_KEY};
 use super::mapping::{CATEGORY, Listing, spec_from};
 use super::signer::BitgetSigner;
-use super::stream::{self, WS_URL};
+use super::stream;
 use super::wire::{
     AccountInfo, Assets, InstrumentDto, RateDto, Settings, TickerDto, parse_decimal, parse_ms,
 };
@@ -57,6 +58,8 @@ pub struct BitgetConnection {
     session: Session,
     pub(super) clock: Arc<dyn Clock>,
     ws_url: String,
+    /// Which of the two accounts this is.
+    broker: BrokerId,
     timing: StreamTiming,
     network: Arc<dyn Network>,
     listings: Mutex<HashMap<String, Listing>>,
@@ -82,26 +85,34 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl BitgetConnection {
     /// Checks the key, that the account is a Unified Trading Account, and what the key may do.
     /// Reads only.
-    pub fn open(credentials: &Credentials, env: &Env) -> Result<Self> {
-        if !DESCRIPTOR.missing_fields(credentials).is_empty() {
+    pub(super) fn open(
+        environment: &'static Environment,
+        credentials: &Credentials,
+        env: &Env,
+    ) -> Result<Self> {
+        let descriptor = environment.descriptor;
+        if !descriptor.missing_fields(credentials).is_empty() {
             return Err(BrokerError::new(
                 ErrorKind::Invalid,
                 "Enter the API key, the secret key and the passphrase.",
             ));
         }
         let field = |key| credentials.get(key).unwrap_or_default();
-        let signer = Arc::new(BitgetSigner::new(
-            field(FIELD_API_KEY),
-            field(FIELD_SECRET_KEY),
-            field(FIELD_PASSPHRASE),
-            Arc::clone(&env.clock),
-        ));
+        let signer = Arc::new(
+            BitgetSigner::new(
+                field(FIELD_API_KEY),
+                field(FIELD_SECRET_KEY),
+                field(FIELD_PASSPHRASE),
+                Arc::clone(&env.clock),
+            )
+            .demo(environment.demo),
+        );
         let secrets: Vec<String> = credentials.secret_values().map(str::to_owned).collect();
         let http = HttpClient::new(
             env.base_url().unwrap_or(BASE_URL),
             Arc::clone(&signer) as Arc<dyn RequestSigner>,
             crate::scrub::Scrubber::new(secrets.iter().map(String::as_str)),
-            env.request_gap(DESCRIPTOR.min_request_gap_ms),
+            env.request_gap(descriptor.min_request_gap_ms),
             Arc::clone(env.network()),
         );
         let api = Arc::new(Api::new(http, Arc::clone(&signer)));
@@ -155,7 +166,7 @@ impl BitgetConnection {
             },
             accounts: vec![AccountRef {
                 id: AccountId::new(info.user_id),
-                label: "Unified account".to_owned(),
+                label: environment.label.to_owned(),
                 kind: AccountKind::Spot,
             }],
         };
@@ -163,7 +174,8 @@ impl BitgetConnection {
             api,
             session,
             clock: Arc::clone(&env.clock),
-            ws_url: env.ws_url().unwrap_or(WS_URL).to_owned(),
+            ws_url: env.ws_url().unwrap_or(environment.ws_url).to_owned(),
+            broker: descriptor.id,
             timing: env.stream_timing,
             network: Arc::clone(env.network()),
             listings: Mutex::new(HashMap::new()),
@@ -244,7 +256,7 @@ fn unknown_market(error: &BrokerError) -> bool {
 
 impl Connection for BitgetConnection {
     fn broker(&self) -> BrokerId {
-        ID
+        self.broker
     }
 
     fn session(&self) -> &Session {

@@ -32,12 +32,42 @@ use crate::model::types::ProductId;
 use crate::secret::Credentials;
 
 pub use connection::BitgetConnection;
-pub use descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_PASSPHRASE, FIELD_SECRET_KEY, ID};
+pub use descriptor::{
+    DEMO_DESCRIPTOR, DEMO_ID, DESCRIPTOR, FIELD_API_KEY, FIELD_PASSPHRASE, FIELD_SECRET_KEY, ID,
+};
 
 /// The production API host.
 pub(crate) const BASE_URL: &str = "https://api.bitget.com";
 
+/// Where one of the two accounts lives. Demo trading has the same host and paths as the real
+/// thing; a header on every request and another stream address make the difference.
+pub(crate) struct Environment {
+    pub descriptor: &'static Descriptor,
+    /// What the account is called.
+    pub label: &'static str,
+    pub ws_url: &'static str,
+    /// Whether this is demo trading, with simulated money.
+    pub demo: bool,
+}
+
+pub(crate) static LIVE: Environment = Environment {
+    descriptor: &DESCRIPTOR,
+    label: "Unified account",
+    ws_url: "wss://ws.bitget.com/v3/ws/private",
+    demo: false,
+};
+
+pub(crate) static DEMO: Environment = Environment {
+    descriptor: &DEMO_DESCRIPTOR,
+    label: "Demo account",
+    ws_url: "wss://wspap.bitget.com/v3/ws/private",
+    demo: true,
+};
+
 pub struct Bitget;
+
+/// Demo trading: the same adapter on Bitget's simulation, with its own keys.
+pub struct BitgetDemo;
 
 impl Broker for Bitget {
     fn descriptor(&self) -> &'static Descriptor {
@@ -45,20 +75,38 @@ impl Broker for Bitget {
     }
 
     fn resolve_market(&self, market: &MarketRef) -> ProductResolution {
-        let expected = DESCRIPTOR.market_source;
-        if !market.source.eq_ignore_ascii_case(expected) {
-            return ProductResolution::OtherSource { expected };
-        }
-        // Bitget writes a spot market as `BTCUSDT`. A perpetual (`BTCUSDT.P`) is not a spot market
-        // and is not read as one.
-        match mapping::symbol_of(&market.symbol) {
-            Some(symbol) => ProductResolution::Market(ProductId::new(symbol)),
-            None => ProductResolution::Unrecognised,
-        }
+        resolve_spot(market)
     }
 
     fn connect(&self, credentials: &Credentials, env: &Env) -> Result<Box<dyn Connection>> {
-        Ok(Box::new(BitgetConnection::open(credentials, env)?))
+        Ok(Box::new(BitgetConnection::open(&LIVE, credentials, env)?))
+    }
+}
+
+impl Broker for BitgetDemo {
+    fn descriptor(&self) -> &'static Descriptor {
+        &DEMO_DESCRIPTOR
+    }
+
+    fn resolve_market(&self, market: &MarketRef) -> ProductResolution {
+        resolve_spot(market)
+    }
+
+    fn connect(&self, credentials: &Credentials, env: &Env) -> Result<Box<dyn Connection>> {
+        Ok(Box::new(BitgetConnection::open(&DEMO, credentials, env)?))
+    }
+}
+
+fn resolve_spot(market: &MarketRef) -> ProductResolution {
+    let expected = DESCRIPTOR.market_source;
+    if !market.source.eq_ignore_ascii_case(expected) {
+        return ProductResolution::OtherSource { expected };
+    }
+    // Bitget writes a spot market as `BTCUSDT`. A perpetual (`BTCUSDT.P`) is not a spot market
+    // and is not read as one.
+    match mapping::symbol_of(&market.symbol) {
+        Some(symbol) => ProductResolution::Market(ProductId::new(symbol)),
+        None => ProductResolution::Unrecognised,
     }
 }
 
@@ -77,6 +125,14 @@ mod tests {
     fn the_adapter_passes_the_conformance_suite() {
         use crate::testing::conformance::run_all;
         run_all(|| Box::new(fake::BitgetExchange::start()));
+    }
+
+    #[test]
+    fn demo_trading_is_not_real_money_and_streams_from_its_own_host() {
+        assert!(DESCRIPTOR.real_money && !DEMO_DESCRIPTOR.real_money);
+        assert_ne!(DESCRIPTOR.id, DEMO_DESCRIPTOR.id);
+        assert!(LIVE.ws_url.starts_with("wss://ws.bitget.com/"));
+        assert!(DEMO.ws_url.starts_with("wss://wspap.bitget.com/"));
     }
 
     #[test]

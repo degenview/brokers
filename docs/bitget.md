@@ -8,6 +8,15 @@ spot: no margin, no futures, **no transfer, withdrawal or deposit**. Symbols are
 `experimental`. The fake exchange in `src/bitget/fake.rs` is **constructed** from the references,
 not captured from the service.
 
+## Demo trading
+
+`bitget-demo` is the same adapter on Bitget's demo trading: the same host and paths, a
+`paptrading: 1` header on every request (public reads included) and the account stream on
+`wss://wspap.bitget.com/v3/ws/private`. It needs its own Demo API key. `real_money` is false.
+Verified live without a key (2026-12-24): the public spot markets and tickers answer with the
+header, with a shorter market list and another order book than the real ones. Whether the demo
+behaves like the real account for keyed requests is not verified.
+
 ## References
 
 Bitget's UTA documentation (bitget.com/api-doc/uta), the OpenAPI of Bitget's own agent SDK

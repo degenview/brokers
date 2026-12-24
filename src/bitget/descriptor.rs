@@ -4,6 +4,7 @@ use crate::adapter::{AccountModel, ClientIdRules, CredentialField, Descriptor, F
 use crate::model::types::BrokerId;
 
 pub const ID: BrokerId = BrokerId::new("bitget");
+pub const DEMO_ID: BrokerId = BrokerId::new("bitget-demo");
 
 pub const FIELD_API_KEY: &str = "api_key";
 pub const FIELD_SECRET_KEY: &str = "secret_key";
@@ -33,7 +34,7 @@ const FIELDS: &[CredentialField] = &[
     },
 ];
 
-pub static DESCRIPTOR: Descriptor = Descriptor {
+const BASE: Descriptor = Descriptor {
     id: ID,
     display_name: "Bitget",
     credential_fields: FIELDS,
@@ -64,4 +65,22 @@ pub static DESCRIPTOR: Descriptor = Descriptor {
     // The tightest limit this adapter meets often is 5 requests a second (account information);
     // orders allow 10.
     min_request_gap_ms: 200,
+};
+
+pub static DESCRIPTOR: Descriptor = BASE;
+
+/// Demo trading: real markets' rules, simulated money, keys of its own.
+pub static DEMO_DESCRIPTOR: Descriptor = Descriptor {
+    id: DEMO_ID,
+    display_name: "Bitget Demo",
+    credential_fields: FIELDS,
+    setup_steps: &[
+        "Sign in to bitget.com and switch to demo trading.",
+        "While in demo trading, open API key management and create a Demo API key with a passphrase. A demo key works only for demo trading; a live key is refused here.",
+        "Give the key read access to Unified account management, and read and write access to Unified account trade.",
+        "Copy the API key, the secret key (shown once) and your passphrase into the fields below.",
+    ],
+    permission_note: "Demo keys read and trade the demo account only. No real money is involved.",
+    real_money: false,
+    ..BASE
 };

@@ -37,7 +37,12 @@ pub struct BitgetSigner {
     clock: Arc<dyn Clock>,
     /// Bitget's time minus this computer's, in milliseconds.
     offset_ms: AtomicI64,
+    /// Demo trading: every request says so.
+    demo: bool,
 }
+
+/// The header that puts a request on demo trading.
+const DEMO_HEADER: (&str, &str) = ("paptrading", "1");
 
 impl fmt::Debug for BitgetSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -73,7 +78,14 @@ impl BitgetSigner {
             key: hmac::Key::new(hmac::HMAC_SHA256, secret_key.trim().as_bytes()),
             clock,
             offset_ms: AtomicI64::new(0),
+            demo: false,
         }
+    }
+
+    /// The signer of a demo trading key.
+    pub fn demo(mut self, demo: bool) -> Self {
+        self.demo = demo;
+        self
     }
 
     /// Records how far this computer's clock is from Bitget's.
@@ -112,8 +124,12 @@ impl BitgetSigner {
 
 impl RequestSigner for BitgetSigner {
     fn headers(&self, request: &RequestParts<'_>) -> Result<Vec<(String, String)>> {
+        // Demo trading has its own markets, so the public reads ask for them too.
+        let demo = self
+            .demo
+            .then(|| (DEMO_HEADER.0.to_owned(), DEMO_HEADER.1.to_owned()));
         if is_public(request.path) {
-            return Ok(Vec::new());
+            return Ok(demo.into_iter().collect());
         }
         let timestamp = self.server_now_ms().to_string();
         let sign = self.sign(&Self::payload(
@@ -123,13 +139,15 @@ impl RequestSigner for BitgetSigner {
             request.query,
             request.body,
         ));
-        Ok(vec![
+        let mut headers = vec![
             ("ACCESS-KEY".to_owned(), self.api_key.clone()),
             ("ACCESS-SIGN".to_owned(), sign),
             ("ACCESS-TIMESTAMP".to_owned(), timestamp),
             ("ACCESS-PASSPHRASE".to_owned(), self.passphrase.clone()),
             ("locale".to_owned(), "en-US".to_owned()),
-        ])
+        ];
+        headers.extend(demo);
+        Ok(headers)
     }
 }
 

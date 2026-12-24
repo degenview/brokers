@@ -5,7 +5,7 @@ use std::time::Duration;
 use rust_decimal::Decimal;
 
 use super::fake::{API_KEY, FakeBitget, PASSPHRASE, SECRET_KEY, USER_ID, credentials};
-use super::{Bitget, ID};
+use super::{Bitget, BitgetDemo, ID};
 use crate::adapter::{Broker, Connection, Env};
 use crate::error::ErrorKind;
 use crate::model::capabilities::Tradability;
@@ -142,4 +142,21 @@ fn balances_markets_quotes_and_fees_are_read() {
         connection.quote(&unknown).unwrap_err().kind,
         ErrorKind::NotFound
     );
+}
+
+#[test]
+fn every_request_of_a_demo_account_says_demo_and_a_live_one_never_does() {
+    for (broker, demo) in [(&Bitget as &dyn Broker, None), (&BitgetDemo, Some("1"))] {
+        let fake = FakeBitget::start();
+        let connection = broker
+            .connect(&credentials(), &env(&fake))
+            .expect("connect");
+        assert_eq!(connection.broker(), broker.descriptor().id);
+        connection
+            .quote(&ProductId::new("BTCUSDT"))
+            .expect("a public read");
+        for request in fake.server.requests() {
+            assert_eq!(request.header("paptrading"), demo, "{}", request.path());
+        }
+    }
 }
