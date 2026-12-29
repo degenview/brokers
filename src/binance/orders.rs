@@ -550,7 +550,11 @@ impl BinanceConnection {
                     .zip(trade.id)
                     .filter(|(_, id)| trade.symbol == symbol && *id >= from)
                     .map(|(execution, id)| (id, execution))
-                    .ok_or_else(|| unreadable("the trade list"))
+                    // Name the row: it stops the history here until someone finds out why.
+                    .ok_or_else(|| match trade.id {
+                        Some(id) => unreadable(&format!("trade {}", compound_id(symbol, id))),
+                        None => unreadable("a trade with no id"),
+                    })
             })
             .collect::<Result<Vec<_>>>()?;
         items.sort_by_key(|(id, _)| *id);

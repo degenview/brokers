@@ -109,8 +109,8 @@ the runtime:
   long wait for the next message, measured on its own clock), an unknown submission outcome, and
   every minute as a backstop.
 
-The shared conformance suite (`testing::conformance`) runs sixteen scenarios against this adapter's
-mock: place / partial fill / fill, duplicate and stale messages, cancel requested versus done, a
+The shared conformance suite (`testing::conformance`) runs against this adapter's mock. Among its
+scenarios: place / partial fill / fill, duplicate and stale messages, cancel requested versus done, a
 cancel racing a fill, a lost reply, a refusal, an invalid order, a stream drop, waking from sleep,
 a revoked key and a rate limit, and four on the record of unconfirmed orders (unreadable later,
 unreadable at start, an accepted order whose record cannot be closed, a failed lookup).

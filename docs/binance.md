@@ -40,7 +40,7 @@ built from the documentation. Every shape listed under "Inferred" is untested ag
 | Place | `POST /api/v3/order` | Sent once, with `newClientOrderId` and `newOrderRespType=ACK`. |
 | Cancel | `DELETE /api/v3/order` | One request per order. `-2011` is answered by looking the order up. |
 | Read | `GET /api/v3/order`, `/openOrders`, `/allOrders`, `/myTrades` | See "Order ids". |
-| Full trade history | `GET /api/v3/myTrades?fromId=` | `executions_after`: one market, oldest first, a page at a time, from the first trade or after a known one. Needs no order seen in this session. The fee is kept in the asset it was paid in. |
+| Full trade history | `GET /api/v3/myTrades?fromId=` | `executions_after`: one market, oldest first, a page at a time, from the first trade or after a known one. Needs no order seen in this session. The fee is kept in the asset it was paid in. Binance does not list the markets an account has traded, so the caller names each one. |
 | Find by client id | `GET /api/v3/order?origClientOrderId=` | Only through `find_submission`, with the market. `find_by_client_id` without a market is refused: Binance cannot search across markets, and "not found" in the markets this session knows would be wrong. |
 | Account stream | WebSocket API `userDataStream.subscribe.signature` | `executionReport` events only. |
 

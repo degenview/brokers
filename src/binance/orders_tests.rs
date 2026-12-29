@@ -725,8 +725,13 @@ fn a_history_with_an_execution_that_cannot_be_read_is_an_error_not_a_gap() {
     let id = place(connection.as_ref(), "a");
     fake.set_order(id.as_str(), "OPEN", "0.0004");
     fake.set_order(id.as_str(), "FILLED", "0.001");
-    fake.with_state(|s| s.trades[0].price = "?".to_owned());
-    assert!(executions_after(connection.as_ref(), None, 0).is_err());
+    let number = fake.with_state(|s| {
+        s.trades[0].price = "?".to_owned();
+        s.trades[0].id
+    });
+    let error = executions_after(connection.as_ref(), None, 0).unwrap_err();
+    let named = format!("trade BTCUSDT:{number}");
+    assert!(error.user_text.contains(&named), "{}", error.user_text);
 }
 
 #[test]

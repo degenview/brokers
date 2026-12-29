@@ -358,6 +358,10 @@ fn executions_are_read_in_order_without_a_gap_or_a_repeat(exchange: &dyn Exchang
         let page = read(after, 1).expect("a page of the history");
         assert!(page.items.len() <= 1, "the limit is kept");
         let done = !page.more;
+        assert!(
+            done || !page.items.is_empty(),
+            "a page that says there is more is not empty"
+        );
         paged.extend(page.items);
         assert!(paged.len() <= whole.items.len(), "nothing is repeated");
         if done {
