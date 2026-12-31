@@ -14,6 +14,7 @@ use super::api::{self, is_unknown_market};
 use super::connection::{PionexConnection, lock, unreadable};
 use super::mapping::{
     compound_id, fill_from, is_client_id, live_order, order_body, size_issue, split_id,
+    split_symbol,
 };
 use super::wire::{FillDto, OrderDto, list_of, parse_ms, read_rows, scalar};
 use crate::adapter::Connection;
@@ -32,10 +33,14 @@ use crate::paging::{self, Frontier, Listed, MarketRead};
 const MAX_ORDERS: usize = 200;
 const MAX_FILLS: usize = 100;
 const DEFAULT_PAGE: usize = 50;
-/// How many markets a list of everything asks: each costs a weight of 5, a second of this
-/// adapter's pace. More are asked for open orders, which matter most.
-const MAX_OPEN_MARKETS: usize = 12;
+/// How many markets are asked at a time: each costs a weight of 5, a second of this adapter's pace,
+/// and an order or a cancel waits until a list is read. The others follow in the next rounds.
+const OPEN_AT_ONCE: usize = 3;
+const FILLS_AT_ONCE: usize = 3;
+/// The markets of a page of past orders, which only the user asks for.
 const MAX_PAST_MARKETS: usize = 4;
+/// Ends the markets in the cursor of a list of several.
+const CURSOR_MARKETS: char = '|';
 /// How many markets are searched per round for a buy that froze money and is in no market known.
 const SEARCH_MARKETS: usize = 2;
 /// The most pages of one market a lookup by client id reads before it says it could not tell.
@@ -68,12 +73,19 @@ fn foreign_cursor() -> BrokerError {
     BrokerError::invalid("That page marker does not belong to this list.")
 }
 
+fn cursor_of(product: Option<&ProductId>, markets: &[String], next: &Frontier) -> String {
+    match product {
+        Some(_) => next.cursor(),
+        None => format!("{}{CURSOR_MARKETS}{}", markets.join(","), next.cursor()),
+    }
+}
+
 impl PionexConnection {
     fn read_order(&self, dto: &OrderDto) -> Option<LiveOrder> {
         let mut memory = lock(&self.memory);
         let step = memory.rules(&dto.symbol).map(|rules| rules.base_step);
         let order = live_order(dto, step)?;
-        memory.saw_order_in(&dto.symbol);
+        memory.note_order(&order);
         Some(order)
     }
 
@@ -188,7 +200,7 @@ impl PionexConnection {
             return Err(BrokerError::invalid(format!("{issue} Nothing was sent.")));
         }
         // The market is one the account uses from here on, whatever becomes of the request.
-        lock(&self.memory).saw_order_in(draft.product.as_str());
+        lock(&self.memory).saw_order_in(draft.product.as_str(), self.api.server_now_ms());
         let answer = self.api.write("POST", api::ORDER, &body)?;
         let number = answer.get("orderId").map(scalar).unwrap_or_default();
         let id = compound_id(draft.product.as_str(), &number);
@@ -271,7 +283,7 @@ impl PionexConnection {
     }
 
     pub(super) fn do_order(&self, id: &OrderId) -> Result<LiveOrder> {
-        let Some((market, number)) = split_id(id.as_str()) else {
+        let Some((_, number)) = split_id(id.as_str()) else {
             return Err(BrokerError::new(
                 ErrorKind::NotFound,
                 "This is not an order that Pionex listed.",
@@ -280,7 +292,12 @@ impl PionexConnection {
         let number = number.to_string();
         let data = self
             .api
-            .read(api::ORDER, &[("symbol", market), ("orderId", &number)])?;
+            .read(api::ORDER, &[("orderId", &number)])
+            .inspect_err(|error| {
+                if error.kind == ErrorKind::NotFound {
+                    lock(&self.memory).drop_order(id);
+                }
+            })?;
         serde_json::from_value(data)
             .ok()
             .and_then(|dto| self.read_order(&dto))
@@ -289,45 +306,58 @@ impl PionexConnection {
             .ok_or_else(|| unreadable("an order"))
     }
 
-    /// The open orders of one market. A market Pionex no longer has holds none.
-    fn open_in(&self, market: &str) -> Result<Vec<LiveOrder>> {
+    /// Reads the open orders of one market into the memory. A market Pionex no longer has holds none.
+    fn read_open_in(&self, market: &str) -> Result<()> {
         let data = match self.api.read(api::OPEN_ORDERS, &[("symbol", market)]) {
             Ok(data) => data,
             Err(error) if is_unknown_market(&error) => {
                 lock(&self.memory).forget(market);
-                return Ok(Vec::new());
+                return Ok(());
             }
             Err(error) => return Err(error),
         };
         let rows = list_of(&data, "orders").ok_or_else(|| unreadable("the open orders"))?;
-        Ok(read_rows::<OrderDto>(rows)
-            .iter()
-            .filter_map(|dto| self.read_order(dto))
-            .collect())
+        lock(&self.memory).replace_open(market);
+        for dto in read_rows::<OrderDto>(rows) {
+            self.read_order(&dto);
+        }
+        Ok(())
     }
 
-    /// The orders that may still trade, in the markets the account is known to use. When a quote
-    /// coin is frozen for buys that none of them holds, the busiest other markets are searched as
-    /// well, a few in each call.
+    /// The orders that may still trade, in the markets the account is known to use. Each call reads
+    /// a few of those markets, and the orders of the rest are as last seen (see [`super::memory`]).
+    /// Once all were read and a quote coin is frozen for buys that none of them holds, the busiest
+    /// other markets are searched as well.
     pub(super) fn do_open_orders(&self) -> Result<Vec<LiveOrder>> {
-        let asked = lock(&self.memory).order_markets(MAX_OPEN_MARKETS);
-        let mut orders = Vec::new();
+        let asked = {
+            let memory = lock(&self.memory);
+            // A search takes a part of each round.
+            memory.next_to_ask(OPEN_AT_ONCE - usize::from(memory.is_searching()))
+        };
         for market in &asked {
-            orders.extend(self.open_in(market)?);
+            self.read_open_in(market)?;
         }
-        let unexplained = lock(&self.memory).unexplained(&orders);
-        if let Some((quote, amount)) = unexplained {
+        let (more, unexplained) = {
+            let memory = lock(&self.memory);
+            (memory.more_to_ask(), memory.unexplained())
+        };
+        if unexplained.is_none() {
+            lock(&self.memory).end_search();
+        }
+        if let Some((quote, amount)) = unexplained.filter(|_| !more) {
             if lock(&self.memory).search_is_new(&quote, amount) {
                 let turnover = self.turnover(&quote);
                 lock(&self.memory).start_search(&quote, amount, &turnover);
             }
             let next = lock(&self.memory).next_to_search(SEARCH_MARKETS, &asked);
             for market in next {
-                orders.extend(self.open_in(&market)?);
+                self.read_open_in(&market)?;
+                lock(&self.memory).searched(&market);
             }
         }
-        orders.retain(|order| !order.status.is_terminal());
-        Ok(orders)
+        let mut memory = lock(&self.memory);
+        memory.end_round();
+        Ok(memory.open_orders())
     }
 
     /// The order placed under `client_id`: asked for by that id and, when Pionex says there is none
@@ -381,8 +411,8 @@ impl PionexConnection {
         Ok(None)
     }
 
-    /// The rows of one market's orders, open and closed, newest first. A market Pionex no longer has
-    /// holds none.
+    /// The rows of one market's orders, open and closed, newest first. Every refusal is an error: a
+    /// lookup must not take one for "no such order".
     fn order_rows(
         &self,
         market: &str,
@@ -395,14 +425,7 @@ impl PionexConnection {
         let mut query = vec![("symbol", market), ("limit", limit.as_str())];
         query.extend(start.as_deref().map(|start| ("startTime", start)));
         query.extend(end.as_deref().map(|end| ("endTime", end)));
-        let data = match self.api.read(api::ALL_ORDERS, &query) {
-            Ok(data) => data,
-            Err(error) if is_unknown_market(&error) => {
-                lock(&self.memory).forget(market);
-                return Ok(Vec::new());
-            }
-            Err(error) => return Err(error),
-        };
+        let data = self.api.read(api::ALL_ORDERS, &query)?;
         list_of(&data, "orders")
             .cloned()
             .ok_or_else(|| unreadable("the orders"))
@@ -449,15 +472,23 @@ impl PionexConnection {
         cursor: Option<&str>,
     ) -> Result<Page<LiveOrder>> {
         let limit = page_size(filter.limit, MAX_ORDERS);
-        let markets = self.past_markets(filter.product.as_ref());
+        let (markets, cursor) =
+            self.past_markets(filter.product.as_ref(), cursor, MAX_PAST_MARKETS)?;
         let start = filter.start_ms.filter(|start| *start > 0);
         let frontier = first_page(cursor, filter.end_ms)?;
         let (rows, next) = paging::page(frontier.as_ref(), limit, MAX_ORDERS, |from, size| {
             markets
                 .iter()
                 .map(|market| {
-                    let rows =
-                        self.order_rows(market, size, start, from.map(Frontier::end_param))?;
+                    let end = from.map(Frontier::end_param);
+                    let rows = match self.order_rows(market, size, start, end) {
+                        Ok(rows) => rows,
+                        Err(error) if is_unknown_market(&error) => {
+                            lock(&self.memory).forget(market);
+                            Vec::new()
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let dtos: Vec<OrderDto> = read_rows(&rows);
                     let oldest = dtos
                         .iter()
@@ -488,14 +519,32 @@ impl PionexConnection {
                     filter.statuses.is_empty() || filter.statuses.contains(&order.status)
                 })
                 .collect(),
-            next_cursor: next.map(|frontier| frontier.cursor()),
+            next_cursor: next.map(|next| cursor_of(filter.product.as_ref(), &markets, &next)),
         })
     }
 
-    fn past_markets(&self, product: Option<&ProductId>) -> Vec<String> {
-        match product {
-            Some(product) => vec![product.as_str().to_owned()],
-            None => lock(&self.memory).past_markets(MAX_PAST_MARKETS),
+    /// The markets of a list and the rest of its cursor. A list of several names them in its cursor:
+    /// what was learned since the first page must not change which markets the next continues.
+    fn past_markets<'a>(
+        &self,
+        product: Option<&ProductId>,
+        cursor: Option<&'a str>,
+        most: usize,
+    ) -> Result<(Vec<String>, Option<&'a str>)> {
+        let cursor = cursor.filter(|cursor| !cursor.is_empty());
+        match (product, cursor) {
+            (Some(product), cursor) => Ok((vec![product.as_str().to_owned()], cursor)),
+            (None, None) => Ok((lock(&self.memory).past_markets(most), None)),
+            (None, Some(cursor)) => {
+                let (markets, rest) = cursor
+                    .split_once(CURSOR_MARKETS)
+                    .ok_or_else(foreign_cursor)?;
+                let markets: Vec<String> = markets.split(',').map(str::to_owned).collect();
+                if markets.iter().any(|market| split_symbol(market).is_none()) {
+                    return Err(foreign_cursor());
+                }
+                Ok((markets, Some(rest)))
+            }
         }
     }
 
@@ -519,7 +568,8 @@ impl PionexConnection {
             return self.fills_of(order, filter, cursor);
         }
         let limit = page_size(filter.limit, MAX_FILLS);
-        let markets = self.past_markets(filter.product.as_ref());
+        let (markets, cursor) =
+            self.past_markets(filter.product.as_ref(), cursor, FILLS_AT_ONCE)?;
         let start = filter
             .start_ms
             .filter(|start| *start > 0)
@@ -567,7 +617,7 @@ impl PionexConnection {
         })?;
         Ok(Page {
             items: rows.into_iter().map(|row| row.item).collect(),
-            next_cursor: next.map(|frontier| frontier.cursor()),
+            next_cursor: next.map(|next| cursor_of(filter.product.as_ref(), &markets, &next)),
         })
     }
 

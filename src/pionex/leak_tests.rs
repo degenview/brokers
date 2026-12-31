@@ -234,3 +234,22 @@ fn a_stream_that_quotes_its_address_shows_no_credential() {
     assert!(reasons[0].contains("INVALID_TOPIC"), "{reasons:?}");
     assert_clean(&format!("{reasons:?}"), "the stream's reasons");
 }
+
+/// The text of a refusal is cut short: a credential across the cut must be gone before that.
+#[test]
+fn a_credential_across_the_cut_of_a_long_reason_does_not_leak_in_part() {
+    for status in [200, 400] {
+        for before in (100..=300).step_by(10) {
+            let message = format!("{}{API_KEY}", "x".repeat(before));
+            let body = serde_json::json!({"result": false, "code": "SOMETHING_NEW",
+                "message": message})
+            .to_string();
+            let server = MockServer::start(move |_| Reply::json(status, &body));
+            let error = Pionex
+                .connect(&credentials(), &env(&server.url))
+                .err()
+                .expect("connect fails");
+            assert!(!shown(&error).contains(&API_KEY[..8]), "{status} {before}");
+        }
+    }
+}

@@ -14,8 +14,8 @@
 //!
 //! **Weights.** Pionex counts a weight per endpoint against 10 a second for the address and 10 for
 //! the account, and answers an excess with HTTP 429 and a ban of 60 seconds that every further
-//! request extends. [`Pacer`] spends half of that, and after a 429 no read is sent until the ban is
-//! over. A write is still sent: it is one request the user asked for.
+//! request extends. [`Pacer`] spends half of that, every repeat of a read included, and after a 429
+//! nothing is sent until the ban is over: a write says so instead of being refused by Pionex.
 //!
 //! **Clock.** A timestamp more than 20 seconds off is refused. Every answer carries Pionex's time,
 //! so the difference is kept current by whatever was last read.
@@ -180,24 +180,32 @@ impl Api {
     }
 
     fn read_once(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        if let Some(left) = self.ban_left() {
-            return Err(rate_limited(Some(left)));
-        }
-        self.pacer.wait(weight_of(path));
-        let pairs = self.parameters(path, query);
-        let pairs: Vec<(&str, &str)> = pairs
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
+        // Every attempt spends its weight, and has the time it is sent at.
         let answer = self
             .http
-            .get(path, &pairs)
+            .repeated(|| {
+                if let Some(left) = self.ban_left() {
+                    return Err(rate_limited(Some(left)));
+                }
+                self.pacer.wait(weight_of(path));
+                let pairs = self.parameters(path, query);
+                let pairs: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                self.http.get_once(path, &pairs)
+            })
             .map_err(|error| self.refine(error, false))?;
         self.open(&answer, false)
     }
 
     /// A request that changes state, with a JSON body. Sent once; never repeated.
     pub fn write(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
+        if self.ban_left().is_some() {
+            return Err(BrokerError::invalid(
+                "Pionex is rate limiting this computer or this account, so nothing was sent. Wait a minute before trying again.",
+            ));
+        }
         self.pacer.wait(weight_of(path));
         let pairs = self.parameters(path, &[]);
         let pairs: Vec<(&str, &str)> = pairs
@@ -248,6 +256,14 @@ impl Api {
                 user_text: "Pionex could not find that.".to_owned(),
                 ..error
             },
+            // A status alone, or with a code that is not known, does not say what a write did.
+            ErrorKind::Rejected if write => BrokerError {
+                kind: ErrorKind::OutcomeUnknown,
+                user_text:
+                    "Pionex could not say what became of the request. It may have been carried out."
+                        .to_owned(),
+                ..error
+            },
             _ => error,
         };
         self.clean(refined)
@@ -259,9 +275,13 @@ impl Api {
         match answer.get("result").and_then(Value::as_bool) {
             Some(true) => Ok(answer.get("data").cloned().unwrap_or(Value::Null)),
             Some(false) => {
-                let field =
-                    |name: &str| answer.get(name).and_then(Value::as_str).unwrap_or_default();
-                Err(self.clean(classify(field("code"), field("message"), write)))
+                // Scrubbed before `classify` cuts it: a credential across the cut would no longer be
+                // recognised.
+                let field = |name: &str| {
+                    let text = answer.get(name).and_then(Value::as_str).unwrap_or_default();
+                    self.http.scrubber().scrub(text)
+                };
+                Err(self.clean(classify(&field("code"), &field("message"), write)))
             }
             None if write => Err(BrokerError::new(
                 ErrorKind::OutcomeUnknown,
@@ -399,10 +419,15 @@ pub fn is_unknown_market(error: &BrokerError) -> bool {
             "TRADE_INVALID_SYMBOL"
                 | "TRADE_INVAILD_SYMBOL"
                 | "MARKET_INVALID_SYMBOL"
-                | "MARKET_PARAMETER_ERROR"
                 | "TAPI_QUOTE_INVALID_SYMBOL"
         )
     )
+}
+
+/// [`is_unknown_market`] of a request to the market list, which refuses a name it does not have with
+/// a code that anywhere else may mean any other parameter.
+pub fn is_unlisted(error: &BrokerError) -> bool {
+    is_unknown_market(error) || error.code.as_deref() == Some("MARKET_PARAMETER_ERROR")
 }
 
 /// What one of Pionex's codes means. `write` says whether the request changes state.

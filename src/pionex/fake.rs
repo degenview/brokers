@@ -151,6 +151,12 @@ pub struct State {
     /// Refuse a timestamp outside the window, as Pionex does. Off by default: the conformance suite
     /// drives the connection with a clock it moves by hand, which Pionex's own does not follow.
     pub enforce_window: bool,
+    /// Refuse these paths with this code.
+    pub refuse_reads: Vec<(String, String)>,
+    /// Fail the next read of the open orders of this market for good (HTTP 400).
+    pub fail_open_orders_of: Option<String>,
+    /// Answer every read with HTTP 502.
+    pub bad_gateway: bool,
     /// Answer these paths with a success that carries no list at all.
     pub omit_lists: Vec<String>,
     /// Answer the market endpoints as Pionex's live service did (the files in `fixtures/`).
@@ -179,6 +185,9 @@ impl Default for State {
             push_sink: None,
             clock_skew_ms: 0,
             enforce_window: false,
+            refuse_reads: Vec::new(),
+            fail_open_orders_of: None,
+            bad_gateway: false,
             omit_lists: Vec::new(),
             live_market_data: false,
             next_id: 0,
@@ -443,6 +452,23 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
     }
     let is_market = |symbol: &str| MARKETS.iter().any(|(market, _)| *market == symbol);
     if request.method == "GET" {
+        if state.bad_gateway {
+            return Reply::json(502, "");
+        }
+        if let Some((_, code)) = state
+            .refuse_reads
+            .iter()
+            .find(|(refused, _)| refused == path)
+        {
+            return refusal(code, "startTime error");
+        }
+        if path == "/api/v1/trade/openOrders"
+            && symbol.is_some()
+            && state.fail_open_orders_of.as_deref() == symbol
+        {
+            state.fail_open_orders_of = None;
+            return Reply::json(400, "");
+        }
         if state.omit_lists.iter().any(|omitted| omitted == path) {
             return success(state, &json!({}));
         }

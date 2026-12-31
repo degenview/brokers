@@ -53,11 +53,13 @@ account stream leaves that amount out: such an order is read again instead of gu
 
 A refusal is HTTP 200 with `"result": false` and a code. On a write, only a code documented as a
 refusal is one; every other code, status or unreadable answer is `OutcomeUnknown`, and nothing is
-sent twice. `TRADE_REPEAT_CLIENT_ORDER_ID` is `OutcomeUnknown` too: the order under that id may be
-the one just sent.
+sent twice. That holds for HTTP 400 as well when its body names no known code; HTTP 401 and 403 are
+refusals. `TRADE_REPEAT_CLIENT_ORDER_ID` is `OutcomeUnknown` too: the order under that id may be the
+one just sent.
 
 An unconfirmed order is looked up by its client id. When Pionex says there is none, the market's
-orders are read back to before it was made, and only then is it "not placed".
+orders are read back to before it was made, and only then is it "not placed". A refusal of that
+list is an error, whatever its code.
 
 ## Lists are per market
 
@@ -69,25 +71,37 @@ Open orders, past orders and trades can only be asked for one market at a time. 
 * when a quote coin is frozen for more than the orders found explain, that quote coin's other
   markets, the busiest first, two in each round.
 
+One read asks at most three markets for open orders and three for trades, so that an order or a
+cancel is not held up by it. The open orders of the other markets are those last seen, which the
+stream and every single order read keep current. After connecting, and when frozen money moved
+without an explanation, further reads follow at once until the 12 likeliest markets were asked; the
+search begins after that. The rest take turns, those read longest ago first. History asks four.
+
+A list of several markets names them in its cursor, so its next page continues the same ones.
+
 **Limits of this.** An open buy placed elsewhere, before connecting, in a coin that is not held can
-take many rounds to show up (365 markets are quoted in USDT, a round is about a minute). At most 12
-markets are asked for open orders and 4 for trades and history in one list; naming a market always
-asks that one. A market traded in the past and emptied since is not asked for its history.
+take many rounds to show up (365 markets are quoted in USDT, a round is about a minute). Naming a
+market always asks that one. A market traded in the past and emptied since is not asked for its
+history.
 
 ## The account stream
 
 One connection follows `BALANCE` and the `ORDER` topic of every market known (99 at most), adding
 markets as they become known. The runtime is told to read the account again when a market is added,
 and when frozen money moves without an order that explains it, which is how an order in an unknown
-market is noticed at once. `FILL` is not used: fills are read when an order changes.
+market is noticed at once. `FILL` is not used: fills are read when an order changes. Pionex repeats a
+market's last order while nothing happens there, so one that last changed before this connection
+began is passed on as what there was, not as news. Pionex allows a connection five messages a
+second; the subscriptions go out at four, one after the other's answer.
 
 ## Rate limits
 
 Pionex allows a weight of 10 a second for each address and each account. Lists weigh 5, everything
 else 1. An excess is HTTP 429 and a ban of 60 seconds, which grows with every request made during
 it. An application's Pionex charts spend from the same allowance, so this adapter keeps to 5 a
-second with a burst of 5 (`min_request_gap_ms`, 200, is per unit of weight), and after a 429 sends
-no read for a minute.
+second with a burst of 5 (`min_request_gap_ms`, 200, is per unit of weight; every repeat of a read
+counts), and after a 429 sends nothing for a minute. An order made in that time is refused here and
+says that nothing was sent.
 
 ## Verified, inferred, untested
 
@@ -118,6 +132,23 @@ an order, a key without a permission, an expired key or one bound to another add
 
 **Not implemented:** futures (the API is marked internal), bots, earn, transfers, sending several
 orders at once and cancelling all of a market.
+
+## Compared with other clients
+
+Read on 2026-12-31, for what cannot be tried without a key: Pionex's own
+[API specification](https://github.com/pionex-official/pionex-open-api) and
+[AI kit](https://github.com/pionex-official/pionex-ai-kit), and the clients
+[Pionex.Net](https://github.com/JKorf/Pionex.Net), [OsEngine](https://github.com/AlexWan/OsEngine),
+[StockSharp](https://github.com/StockSharp/Connectors),
+[pionex-go](https://github.com/tigusigalpa/pionex-go) and
+[pionex_python](https://github.com/LeoThern/pionex_python).
+
+* All agree with this adapter on the signature of requests and of the stream, the body of an order
+  and of a cancel, the amount of a market buy, the paths, and the shape of orders, trades, balances
+  and stream messages.
+* A single order is read by `orderId` alone, as in the specification; the AI kit adds the symbol.
+* OsEngine calls a closed order done when anything filled and cancelled otherwise, and takes the fee
+  off the size when it is in the base coin. Here a partly filled one is cancelled with its fills.
 
 ## Trying it without an account
 

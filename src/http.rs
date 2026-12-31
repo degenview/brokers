@@ -367,6 +367,12 @@ impl HttpClient {
         self.read("GET", path, query, Payload::None)
     }
 
+    /// One attempt of [`HttpClient::get`], for a caller that does something of its own before each
+    /// (spends a weight, reads the clock) and repeats it with [`HttpClient::repeated`].
+    pub fn get_once(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        self.once("GET", path, query, Payload::None, false)
+    }
+
     /// A signed POST that **changes nothing** (a preview). Treated and retried like a read.
     pub fn post_read(&self, path: &str, body: &Value) -> Result<Value> {
         self.read("POST", path, &[], Payload::Json(body))
@@ -419,9 +425,15 @@ impl HttpClient {
         query: &[(&str, &str)],
         payload: Payload<'_>,
     ) -> Result<Value> {
+        self.repeated(|| self.once(method, path, query, payload, false))
+    }
+
+    /// Makes a read's `attempt` until it succeeds, fails for good or has failed often enough, with
+    /// a growing pause between two.
+    pub fn repeated(&self, mut attempt_read: impl FnMut() -> Result<Value>) -> Result<Value> {
         let mut last = None;
         for attempt in 0..READ_ATTEMPTS {
-            match self.once(method, path, query, payload, false) {
+            match attempt_read() {
                 Ok(value) => return Ok(value),
                 Err(error)
                     if error.is_transient()
@@ -748,9 +760,8 @@ impl HttpClient {
         write: bool,
     ) -> BrokerError {
         let (message, code) = error_fields(body);
-        let note = message
-            .clone()
-            .unwrap_or_else(|| body.chars().take(DETAIL_LIMIT).collect());
+        // Scrubbed before it is cut: a credential across the cut would no longer be recognised.
+        let note = self.scrubber.scrub(message.as_deref().unwrap_or(body));
         let note: String = note.chars().take(DETAIL_LIMIT).collect();
         let detail = self.detail(method, path, status, &note);
         let error = match status {

@@ -180,14 +180,18 @@ pub fn size_issue(draft: &OrderDraft, rules: &Rules) -> Option<String> {
 ///
 /// * an order for a size is filled when all of that size traded, and otherwise it was cancelled
 ///   (or, immediate-or-cancel, ran out of a counterparty): `Cancelled`, with whatever it filled;
+/// * without a readable traded size nobody can tell: `Unknown`;
 /// * a market buy is for an amount of money and cannot spend it to the last digit, since what it
 ///   buys comes in steps of `step`: it is filled when what is left would not buy one more step.
-///   Without its amount (the account stream leaves it out) nobody can tell: `Unknown`.
+///   Without its amount (the account stream leaves it out) or the step, `Unknown`.
 fn status_of(dto: &OrderDto, size: Option<OrderSize>, step: Option<Decimal>) -> OrderStatus {
     match dto.status.to_ascii_uppercase().as_str() {
         "OPEN" => return OrderStatus::Open,
         "CLOSED" => {}
         _ => return OrderStatus::Unknown,
+    }
+    if parse_decimal(&dto.filled_size).is_none() {
+        return OrderStatus::Unknown;
     }
     let filled = positive(&dto.filled_size);
     let spent = positive(&dto.filled_amount);
@@ -198,11 +202,17 @@ fn status_of(dto: &OrderDto, size: Option<OrderSize>, step: Option<Decimal>) -> 
             let Some(spent) = spent else {
                 return OrderStatus::Unknown;
             };
-            let one_step = step
-                .zip(spent.checked_div(filled))
-                .and_then(|(step, price)| step.checked_mul(price))
-                .unwrap_or(Decimal::ZERO);
-            spent >= amount || amount - spent < one_step
+            if spent < amount {
+                let Some(one_step) = step
+                    .zip(spent.checked_div(filled))
+                    .and_then(|(step, price)| step.checked_mul(price))
+                else {
+                    return OrderStatus::Unknown;
+                };
+                amount - spent < one_step
+            } else {
+                true
+            }
         }
         (None, Some(_)) => return OrderStatus::Unknown,
     };
@@ -526,6 +536,19 @@ mod tests {
         assert_eq!(bought(Some("50"), "0.000555", "49.95"), OrderStatus::Filled);
         assert_eq!(bought(Some("50"), "0.0005", "45"), OrderStatus::Cancelled);
         assert_eq!(bought(Some("50"), "0", "0"), OrderStatus::Cancelled);
+        // Without the market's step, or without what was traded, it is not guessed.
+        let bare = |filled: Option<&str>| {
+            let mut row = json!({"orderId": 1, "symbol": "BTC_USDT", "type": "MARKET",
+                "side": "BUY", "amount": "50", "filledAmount": "49.95", "status": "CLOSED"});
+            if let Some(filled) = filled {
+                row["filledSize"] = json!(filled);
+            }
+            live_order(&serde_json::from_value(row).unwrap(), None)
+                .unwrap()
+                .status
+        };
+        assert_eq!(bare(Some("0.000555")), OrderStatus::Unknown);
+        assert_eq!(bare(None), OrderStatus::Unknown);
         // The stream leaves the amount out: not guessed.
         assert_eq!(bought(None, "0.000555", "49.95"), OrderStatus::Unknown);
         assert_eq!(bought(None, "0", "0"), OrderStatus::Cancelled);

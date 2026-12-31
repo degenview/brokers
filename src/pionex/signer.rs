@@ -2,7 +2,7 @@
 //! `PIONEX-SIGNATURE` header, with the API key in `PIONEX-KEY`.
 //!
 //! What is signed is `METHOD` + path + `?` + the query sorted by name (with `timestamp`) + the JSON
-//! body, with nothing between them. The query and the body are the bytes that are sent: [`super::api`]
+//! body, with nothing between them. The query and the body are the bytes that are sent: `super::api`
 //! puts the query in order and adds the timestamp before it is signed. The market list and the
 //! prices are public and carry neither key nor signature.
 //!

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use super::api::{self, Api, is_unknown_market};
+use super::api::{self, Api, is_unknown_market, is_unlisted};
 use super::descriptor::{DESCRIPTOR, FIELD_API_KEY, FIELD_API_SECRET};
 use super::mapping::{spec_from, symbol_of};
 use super::memory::{Catalogue, Memory};
@@ -248,7 +248,7 @@ impl Connection for PionexConnection {
             .ok_or_else(unavailable)?;
         let data = match self.api.read(api::SYMBOLS, &[("symbols", &market)]) {
             Ok(data) => data,
-            Err(error) if is_unknown_market(&error) => {
+            Err(error) if is_unlisted(&error) => {
                 lock(&self.memory).forget(&market);
                 return Err(unavailable());
             }

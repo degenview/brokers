@@ -9,14 +9,21 @@
 //!   held are tried first and then ([`Memory::next_to_search`]) the busiest markets, a few at a
 //!   time.
 //!
+//! Reading them all at once would hold up an order or a cancel for many seconds, so each read of the
+//! open orders asks a few markets, those waiting longest first, and the open orders of the others
+//! are the ones last seen there, which the stream and every single order read keep current.
+//!
 //! What this cannot do is say at once that nothing else is open: `docs/pionex.md` states the limit.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use rust_decimal::Decimal;
 
 use super::wire::{BalanceDto, parse_decimal};
-use crate::model::types::{LiveOrder, OrderSize, ProductSpec, Side};
+use crate::model::types::{LiveOrder, OrderId, OrderSize, OrderStatus, ProductSpec, Side};
+
+/// How many markets are read one round after the other, without waiting for the next regular one.
+const SOON: usize = 12;
 
 /// The rules of a market that [`ProductSpec`] has no place for.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,9 +61,17 @@ struct Search {
 
 #[derive(Default)]
 pub struct Memory {
-    /// Markets an order was seen in, and a number that grows with every sighting.
-    markets: BTreeMap<String, u64>,
-    sightings: u64,
+    /// Markets an order was seen in, and when one last did something there (Pionex's time).
+    markets: BTreeMap<String, i64>,
+    /// The orders last seen open.
+    open: BTreeMap<OrderId, LiveOrder>,
+    /// The orders seen ended. A list read a moment before an order's end can arrive after it.
+    ended: HashSet<OrderId>,
+    /// When, in order of reading, each market's open orders were last read.
+    asked: HashMap<String, u64>,
+    reads: u64,
+    /// How many times the open orders were read to the end.
+    rounds: u64,
     /// The coins held: free and frozen.
     holdings: BTreeMap<String, (Decimal, Decimal)>,
     rules: HashMap<String, Rules>,
@@ -83,21 +98,91 @@ fn push_new(list: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
 }
 
 impl Memory {
-    pub fn saw_order_in(&mut self, market: &str) {
-        self.sightings += 1;
-        if self
-            .markets
-            .insert(market.to_owned(), self.sightings)
-            .is_none()
-        {
-            self.revision += 1;
+    /// An order did something in `market` at `at_ms`. Seeing an old one again changes nothing.
+    pub fn saw_order_in(&mut self, market: &str, at_ms: i64) {
+        match self.markets.get_mut(market) {
+            Some(last) => *last = (*last).max(at_ms),
+            None => {
+                self.markets.insert(market.to_owned(), at_ms);
+                self.revision += 1;
+            }
         }
+    }
+
+    /// Takes an order as Pionex reported it just now.
+    pub fn note_order(&mut self, order: &LiveOrder) {
+        self.saw_order_in(
+            order.product.as_str(),
+            order.updated_ms.or(order.created_ms).unwrap_or_default(),
+        );
+        if order.status.is_terminal() {
+            self.open.remove(&order.id);
+            self.ended.insert(order.id.clone());
+        } else if order.status != OrderStatus::Unknown
+            && !self.ended.contains(&order.id)
+            && self
+                .open
+                .get(&order.id)
+                .is_none_or(|held| held.updated_ms <= order.updated_ms)
+        {
+            self.open.insert(order.id.clone(), order.clone());
+        }
+    }
+
+    /// Pionex has no such order.
+    pub fn drop_order(&mut self, id: &OrderId) {
+        self.open.remove(id);
+    }
+
+    /// The open orders of `market` are about to be listed: those seen there before are replaced.
+    pub fn replace_open(&mut self, market: &str) {
+        self.reads += 1;
+        self.asked.insert(market.to_owned(), self.reads);
+        self.open
+            .retain(|_, order| order.product.as_str() != market);
+    }
+
+    /// The orders last seen open, in every market.
+    pub fn open_orders(&self) -> Vec<LiveOrder> {
+        self.open.values().cloned().collect()
+    }
+
+    /// The next `count` markets to read the open orders of: those never read, the likeliest first,
+    /// then those read longest ago.
+    pub fn next_to_ask(&self, count: usize) -> Vec<String> {
+        let mut markets = self.order_markets(usize::MAX);
+        markets.sort_by_key(|market| self.asked.get(market).copied().unwrap_or(0));
+        markets.truncate(count);
+        markets
+    }
+
+    /// Whether one of the likeliest markets was not read since [`Memory::look_again`].
+    pub fn more_to_ask(&self) -> bool {
+        self.order_markets(SOON)
+            .iter()
+            .any(|market| !self.asked.contains_key(market))
+    }
+
+    /// Something happened that no message told of: every market is worth reading again.
+    pub fn look_again(&mut self) {
+        self.asked.clear();
+    }
+
+    pub fn end_round(&mut self) {
+        self.rounds += 1;
+    }
+
+    pub fn rounds(&self) -> u64 {
+        self.rounds
     }
 
     /// Pionex no longer has this market.
     pub fn forget(&mut self, market: &str) {
         self.markets.remove(market);
         self.rules.remove(market);
+        self.asked.remove(market);
+        self.open
+            .retain(|_, order| order.product.as_str() != market);
     }
 
     /// What is held now replaces what was held before.
@@ -146,9 +231,9 @@ impl Memory {
             .map_or(Decimal::ZERO, |(_, frozen)| *frozen)
     }
 
-    /// The markets orders were seen in, the latest first.
+    /// The markets orders were seen in, the one where something happened last first.
     fn known(&self) -> Vec<String> {
-        let mut seen: Vec<(&String, &u64)> = self.markets.iter().collect();
+        let mut seen: Vec<(&String, &i64)> = self.markets.iter().collect();
         seen.sort_by(|a, b| b.1.cmp(a.1));
         seen.into_iter().map(|(market, _)| market.clone()).collect()
     }
@@ -200,16 +285,16 @@ impl Memory {
         markets
     }
 
-    /// The quote coin that is frozen for buys nobody listed, and how much of it. `open` is every
-    /// open order found. A little is always left over: fees, and orders read a moment later.
-    pub fn unexplained(&self, open: &[LiveOrder]) -> Option<(String, Decimal)> {
+    /// The quote coin that is frozen for buys nobody listed, and how much of it. A little is always
+    /// left over: fees, and orders read a moment later.
+    pub fn unexplained(&self) -> Option<(String, Decimal)> {
         super::mapping::QUOTES.iter().find_map(|quote| {
             let frozen = self.frozen(quote);
             if frozen <= Decimal::ZERO {
                 return None;
             }
             let mut explained = Decimal::ZERO;
-            for order in open {
+            for order in self.open.values() {
                 let Some((base, order_quote)) =
                     super::mapping::split_symbol(order.product.as_str())
                 else {
@@ -265,19 +350,27 @@ impl Memory {
         };
     }
 
-    /// The next `count` markets of the search that are not in `asked`. Empty when every market was
-    /// asked: the search is not repeated until the amount changes.
-    pub fn next_to_search(&mut self, count: usize, asked: &[String]) -> Vec<String> {
-        let mut next = Vec::with_capacity(count);
-        while next.len() < count {
-            let Some(market) = self.search.queue.pop_front() else {
-                break;
-            };
-            if !asked.contains(&market) {
-                next.push(market);
-            }
-        }
-        next
+    /// The next `count` markets of the search, without those just read. Empty when every market was
+    /// searched: that is not repeated until the amount changes.
+    pub fn next_to_search(&mut self, count: usize, just_read: &[String]) -> Vec<String> {
+        self.search
+            .queue
+            .retain(|market| !just_read.contains(market));
+        self.search.queue.iter().take(count).cloned().collect()
+    }
+
+    /// `market` was read for the search. One whose read failed is still in it.
+    pub fn searched(&mut self, market: &str) {
+        self.search.queue.retain(|waiting| waiting != market);
+    }
+
+    /// Everything frozen is accounted for.
+    pub fn end_search(&mut self) {
+        self.search = Search::default();
+    }
+
+    pub fn is_searching(&self) -> bool {
+        !self.search.queue.is_empty()
     }
 }
 
@@ -325,12 +418,14 @@ mod tests {
         // Nothing frozen: only the markets orders were seen in, the latest first.
         let mut idle = memory(&[balance("BTC", "1", "0"), balance("USDT", "5", "0")]);
         assert!(idle.order_markets(9).is_empty());
-        idle.saw_order_in("ETH_USDT");
-        idle.saw_order_in("SOL_USDT");
+        idle.saw_order_in("ETH_USDT", 1);
+        idle.saw_order_in("SOL_USDT", 2);
+        // An old order seen again is nothing new there.
+        idle.saw_order_in("ETH_USDT", 1);
         assert_eq!(idle.order_markets(9), ["SOL_USDT", "ETH_USDT"]);
         // An open sale of ETH: both of its markets, before anything else.
         let mut selling = memory(&[balance("ETH", "0", "1")]);
-        selling.saw_order_in("SOL_USDT");
+        selling.saw_order_in("SOL_USDT", 1);
         assert_eq!(
             selling.order_markets(9),
             ["ETH_USDT", "ETH_BTC", "SOL_USDT"]
@@ -346,10 +441,45 @@ mod tests {
     }
 
     #[test]
+    fn open_orders_are_read_a_few_markets_at_a_time_until_all_were() {
+        let mut memory = memory(&[]);
+        for (at, market) in ["BTC_USDT", "ETH_USDT", "SOL_USDT"].into_iter().enumerate() {
+            memory.saw_order_in(market, at as i64);
+        }
+        memory.note_order(&buy(1, "BTC_USDT", "1", "40"));
+        let first = memory.next_to_ask(2);
+        assert_eq!(first, ["SOL_USDT", "ETH_USDT"]);
+        for market in &first {
+            memory.replace_open(market);
+        }
+        assert!(memory.more_to_ask());
+        // What was seen in the market not read yet still stands.
+        assert_eq!(memory.open_orders().len(), 1);
+        assert_eq!(memory.next_to_ask(2), ["BTC_USDT", "SOL_USDT"]);
+        memory.replace_open("BTC_USDT");
+        assert!(memory.open_orders().is_empty() && !memory.more_to_ask());
+        memory.look_again();
+        assert!(memory.more_to_ask());
+    }
+
+    #[test]
+    fn an_order_that_ended_is_not_open_again_in_a_list_read_before_its_end() {
+        let mut memory = memory(&[]);
+        let open = buy(1, "BTC_USDT", "1", "40");
+        let mut ended = open.clone();
+        ended.status = OrderStatus::Cancelled;
+        memory.note_order(&open);
+        memory.note_order(&ended);
+        memory.replace_open("BTC_USDT");
+        memory.note_order(&open);
+        assert!(memory.open_orders().is_empty());
+    }
+
+    #[test]
     fn past_trades_are_looked_for_in_one_market_of_each_coin_held() {
         let mut memory = memory(&[balance("BTC", "1", "0"), balance("ETH", "1", "0")]);
         assert_eq!(memory.past_markets(9), ["BTC_USDT", "ETH_USDT"]);
-        memory.saw_order_in("ETH_BTC");
+        memory.saw_order_in("ETH_BTC", 1);
         assert_eq!(memory.past_markets(9), ["ETH_BTC", "BTC_USDT", "ETH_USDT"]);
         memory.forget("ETH_BTC");
         assert_eq!(memory.past_markets(9), ["BTC_USDT", "ETH_USDT"]);
@@ -365,9 +495,9 @@ mod tests {
         assert_eq!(memory.order_markets(9), ["BTC_USDT"]);
     }
 
-    fn buy(market: &str, size: &str, price: &str) -> LiveOrder {
+    fn buy(number: u64, market: &str, size: &str, price: &str) -> LiveOrder {
         super::super::mapping::live_order(
-            &serde_json::from_value(serde_json::json!({"orderId": 1, "symbol": market,
+            &serde_json::from_value(serde_json::json!({"orderId": number, "symbol": market,
                 "type": "LIMIT", "side": "BUY", "size": size, "price": price, "status": "OPEN"}))
             .unwrap(),
             None,
@@ -379,10 +509,12 @@ mod tests {
     fn money_frozen_for_a_buy_nobody_listed_is_searched_for_once_by_turnover() {
         let mut memory = memory(&[balance("USDT", "0", "100")]);
         // Explained but for a fee: nothing to look for.
-        assert_eq!(memory.unexplained(&[buy("SOL_USDT", "1", "99.5")]), None);
-        let (quote, left) = memory
-            .unexplained(&[buy("SOL_USDT", "1", "40"), buy("ETH_BTC", "1", "60")])
-            .unwrap();
+        memory.note_order(&buy(1, "SOL_USDT", "1", "99.5"));
+        assert_eq!(memory.unexplained(), None);
+        memory.replace_open("SOL_USDT");
+        memory.note_order(&buy(2, "SOL_USDT", "1", "40"));
+        memory.note_order(&buy(3, "ETH_BTC", "1", "60"));
+        let (quote, left) = memory.unexplained().unwrap();
         assert_eq!((quote.as_str(), left), ("USDT", d("60")));
         assert!(memory.search_is_new(&quote, left));
         let turnover = HashMap::from([
@@ -392,7 +524,11 @@ mod tests {
         memory.start_search(&quote, left, &turnover);
         let asked = ["ETH_USDT".to_owned()];
         assert_eq!(memory.next_to_search(1, &asked), ["BTC_USDT"]);
+        // Its read failed: it is still to do.
+        assert_eq!(memory.next_to_search(1, &asked), ["BTC_USDT"]);
+        memory.searched("BTC_USDT");
         assert_eq!(memory.next_to_search(2, &asked), ["SOL_USDT"]);
+        memory.searched("SOL_USDT");
         assert!(memory.next_to_search(2, &asked).is_empty());
         // The same amount is not searched for again; another one is.
         assert!(!memory.search_is_new(&quote, left));

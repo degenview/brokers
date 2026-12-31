@@ -206,5 +206,20 @@ fn after_a_rate_limit_no_read_is_sent_into_the_ban() {
         assert!((50_000..=60_000).contains(&wait), "{wait}");
     }
     assert!(started.elapsed() < Duration::from_secs(5));
+    // Nor is an order, which would only make the ban longer; it says that nothing was sent.
+    let order = OrderDraft {
+        product: ProductId::new("BTC_USDT"),
+        side: Side::Buy,
+        kind: OrderKind::Limit {
+            base_size: "0.001".parse().unwrap(),
+            price: "80000".parse().unwrap(),
+            tif: TimeInForce::GoodTilCancelled,
+            post_only: false,
+        },
+    };
+    let error = connection
+        .place(&order, &ClientOrderId::new("c-1"))
+        .unwrap_err();
+    assert!(error.to_string().contains("nothing was sent"), "{error}");
     assert_eq!(fake.server.request_count(), before + 1);
 }

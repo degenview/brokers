@@ -174,7 +174,7 @@ fn a_named_refusal_creates_nothing_and_a_missing_permission_says_so() {
 #[test]
 fn a_write_that_did_not_clearly_finish_is_unknown_and_never_repeated() {
     type Arrange = fn(&mut super::fake::State);
-    let cases: [(&str, Arrange); 5] = [
+    let cases: [(&str, Arrange); 6] = [
         ("a lost reply", |s| s.drop_reply_after_create = true),
         ("a 500 after it was made", |s| {
             s.status_after_create = Some(500);
@@ -185,6 +185,9 @@ fn a_write_that_did_not_clearly_finish_is_unknown_and_never_repeated() {
         ("a code never seen", |s| {
             s.answer_next_write =
                 Some(json!({"result": false, "code": "SYSTEM_BUSY", "message": "busy"}));
+        }),
+        ("a 400 with a code never seen", |s| {
+            s.status_after_create = Some(400);
         }),
         ("an answer that is not Pionex's", |s| {
             s.answer_next_write = Some(json!({"hello": 1}));
@@ -241,6 +244,14 @@ fn an_order_is_called_absent_only_when_its_market_s_orders_say_so_too() {
     // A list that came back without its orders is not "no orders".
     fake.with_state(|s| s.omit_lists = vec!["/api/v1/trade/allOrders".to_owned()]);
     assert!(find("another-one", 0).is_err());
+    // Nor is a list that was refused, whatever the reason.
+    fake.with_state(|s| s.omit_lists.clear());
+    for code in ["MARKET_PARAMETER_ERROR", "TRADE_INVALID_SYMBOL"] {
+        fake.with_state(|s| {
+            s.refuse_reads = vec![("/api/v1/trade/allOrders".to_owned(), code.to_owned())];
+        });
+        assert!(find("another-one", 0).is_err(), "{code}");
+    }
     // An id Pionex would never have taken was never sent.
     let before = fake.server.request_count();
     assert!(find("not an id", 0).unwrap().is_none());
@@ -354,6 +365,52 @@ fn open_orders_made_elsewhere_are_found_by_what_they_freeze() {
 }
 
 #[test]
+fn a_search_asks_again_for_a_market_whose_read_failed() {
+    let fake = FakePionex::start();
+    let connection = connect(&fake);
+    fake.with_state(|s| {
+        s.add_order("SOL_USDT", "BUY", "100", "3");
+        s.fail_open_orders_of = Some("SOL_USDT".to_owned());
+    });
+    connection.balances().unwrap();
+    let mut failures = 0;
+    for _ in 0..6 {
+        match connection.open_orders() {
+            Ok(orders) if !orders.is_empty() => {
+                assert_eq!(failures, 1);
+                return;
+            }
+            Ok(_) => {}
+            Err(_) => failures += 1,
+        }
+    }
+    panic!("the order was given up");
+}
+
+#[test]
+fn every_attempt_of_a_read_spends_its_weight() {
+    let fake = FakePionex::start();
+    let unit = Duration::from_millis(100);
+    let connection = Pionex
+        .connect(
+            &credentials(),
+            &Env::default()
+                .with_loopback_base_url(fake.url())
+                .with_request_gap(unit),
+        )
+        .expect("connect");
+    fake.with_state(|s| s.bad_gateway = true);
+    let filter = FillFilter {
+        product: Some(ProductId::new("BTC_USDT")),
+        ..FillFilter::default()
+    };
+    let started = std::time::Instant::now();
+    connection.fills(&filter, None).unwrap_err();
+    // Three attempts of weight five; five of the fifteen may go at once.
+    assert!(started.elapsed() >= unit * 10);
+}
+
+#[test]
 fn a_market_pionex_dropped_holds_no_orders_and_does_not_fail_the_rest() {
     let fake = FakePionex::start();
     let connection = connect(&fake);
@@ -401,6 +458,20 @@ fn history_pages_through_every_market_without_a_repeat() {
             )
             .unwrap();
         seen.extend(page.items.into_iter().map(|order| order.id));
+        if cursor.is_none() {
+            // A market that becomes known between two pages is not in this list.
+            fake.with_state(|s| {
+                s.add_order("SOL_USDT", "BUY", "10", "1");
+                let order = s.orders.last_mut().unwrap();
+                order.created_ms = 1_600_000_000_000;
+                order.open = false;
+            });
+            let sol = HistoryFilter {
+                product: Some(ProductId::new("SOL_USDT")),
+                ..HistoryFilter::default()
+            };
+            assert_eq!(connection.order_history(&sol, None).unwrap().items.len(), 1);
+        }
         cursor = page.next_cursor;
         if cursor.is_none() {
             break;

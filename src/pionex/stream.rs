@@ -69,10 +69,10 @@ pub(super) struct Config {
 }
 
 impl Config {
-    /// The pause between two subscriptions: 150 ms at the default timing, which keeps well below
-    /// ten messages a second.
+    /// The pause between two subscriptions: 250 ms at the default timing. Pionex allows a connection
+    /// five messages a second, and the answers to its pings are among them.
     fn pause(&self) -> Duration {
-        self.timing.max_silence * 3 / 400
+        self.timing.max_silence / 80
     }
 
     /// How long an order message may take to explain a change of what is frozen: 2 seconds at the
@@ -211,6 +211,10 @@ struct Feed<'a> {
     order_seen: Option<Instant>,
     /// What is frozen changed, and nothing explained it yet.
     unexplained: Option<Instant>,
+    /// Pionex's time when this connection began.
+    since_ms: i64,
+    /// An order ended in a way its message does not tell.
+    unclear: bool,
 }
 
 fn session(
@@ -247,8 +251,12 @@ fn session(
         last: HashMap::new(),
         order_seen: None,
         unexplained: None,
+        since_ms: config.api.server_now_ms(),
+        unclear: false,
     };
     let mut live = false;
+    // The last read of the open orders whose rest was asked for.
+    let mut rounds = 0;
     // Whether every subscription asked for so far has been answered.
     let mut settled = false;
     loop {
@@ -283,11 +291,30 @@ fn session(
             } else {
                 live = true;
                 backoff.reset();
+                // What happened while there was no stream may be in any market.
+                lock(&config.memory).look_again();
                 sink.event(StreamEvent::Connected);
             }
         }
-        if live && feed.moved_elsewhere() {
-            sink.event(StreamEvent::Gap);
+        if live {
+            // The runtime takes a gap for "connected", so none is sent before.
+            let moved = feed.moved_elsewhere();
+            let mut again = std::mem::take(&mut feed.unclear) || moved;
+            {
+                let mut memory = lock(&config.memory);
+                if moved {
+                    memory.look_again();
+                }
+                // A read takes a few markets, so that an order or a cancel is not held up by it:
+                // the rest is asked for in further ones.
+                if rounds != memory.rounds() {
+                    rounds = memory.rounds();
+                    again |= memory.more_to_ask();
+                }
+            }
+            if again {
+                sink.event(StreamEvent::Gap);
+            }
         }
         let message = match health.read(&mut socket) {
             Ok(Some(message)) => message,
@@ -315,7 +342,7 @@ fn session(
         match feed.handle(&value) {
             Handled::Done => {}
             Handled::Ping => {
-                let pong = json!({"op": "PONG", "timestamp": config.api.server_now_ms()});
+                let pong = json!({"op": "PONG", "timestamp": value["timestamp"]});
                 if let Err(error) = send(&mut socket, pong.to_string()) {
                     return error;
                 }
@@ -427,8 +454,10 @@ impl Feed<'_> {
             Value::Array(rows) => rows.as_slice(),
             one => std::slice::from_ref(one),
         };
+        // Pionex also sends a market's last order when it is only idle: one that has not changed
+        // since this connection began is what there was, and no news.
+        let (mut news, mut known) = (Vec::new(), Vec::new());
         let mut unclear = false;
-        let mut orders = Vec::new();
         {
             let mut memory = lock(self.memory);
             for mut dto in read_rows::<OrderDto>(rows) {
@@ -439,26 +468,26 @@ impl Feed<'_> {
                 let Some(order) = live_order(&dto, step) else {
                     continue;
                 };
-                memory.saw_order_in(&dto.symbol);
+                memory.note_order(&order);
+                let new = order.updated_ms.is_some_and(|at| at >= self.since_ms);
                 if order.status == OrderStatus::Unknown {
-                    unclear = true;
+                    unclear |= new;
+                } else if new {
+                    news.push(order);
                 } else {
-                    orders.push(order);
+                    known.push(order);
                 }
             }
         }
-        if !orders.is_empty() || unclear {
+        if !news.is_empty() || unclear {
             self.order_seen = Some(Instant::now());
             self.unexplained = None;
         }
-        if !orders.is_empty() {
-            self.sink.event(StreamEvent::Orders {
-                orders,
-                snapshot: false,
-            });
-        }
-        if unclear {
-            self.sink.event(StreamEvent::Gap);
+        self.unclear |= unclear;
+        for (orders, snapshot) in [(known, true), (news, false)] {
+            if !orders.is_empty() {
+                self.sink.event(StreamEvent::Orders { orders, snapshot });
+            }
         }
     }
 }
@@ -490,6 +519,8 @@ mod tests {
             last: HashMap::new(),
             order_seen: None,
             unexplained: None,
+            since_ms: 1_700_000_000_000,
+            unclear: false,
         }
     }
 
@@ -537,8 +568,31 @@ mod tests {
         let mut message = order("CLOSED", "0.0004");
         message["data"]["type"] = json!("MARKET");
         message["data"]["size"] = json!("");
-        feed(&memory, &sink).handle(&message);
-        assert_eq!(sink.take(), [StreamEvent::Gap]);
+        let mut feed = feed(&memory, &sink);
+        feed.handle(&message);
+        // The session says so once it is connected.
+        assert!(feed.unclear && sink.take().is_empty());
+    }
+
+    #[test]
+    fn a_market_s_last_order_from_before_the_connection_is_no_news() {
+        let (memory, sink) = (Mutex::default(), Collect::default());
+        let mut feed = feed(&memory, &sink);
+        feed.since_ms = 1_797_949_791_000;
+        feed.handle(&order("CLOSED", "0.001"));
+        let mut later = order("CLOSED", "0.001");
+        later["data"]["orderId"] = json!(43);
+        later["data"]["updateTime"] = json!(1_797_949_791_000_i64);
+        feed.handle(&later);
+        let snapshots: Vec<bool> = sink
+            .take()
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Orders { snapshot, .. } => Some(*snapshot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(snapshots, [true, false]);
     }
 
     #[test]
@@ -566,7 +620,7 @@ mod tests {
     fn markets_are_followed_one_at_a_time_and_a_refused_one_is_skipped() {
         let (memory, sink) = (Mutex::new(Memory::default()), Collect::default());
         let mut feed = feed(&memory, &sink);
-        lock(&memory).saw_order_in("BTC_USDT");
+        lock(&memory).saw_order_in("BTC_USDT", 1);
         feed.subscriptions.follow(&lock(&memory));
         assert_eq!(feed.subscriptions.next(Duration::ZERO), Some(None));
         assert_eq!(
@@ -587,8 +641,8 @@ mod tests {
         assert_eq!(feed.handle(&refused), Handled::Done);
         assert!(feed.subscriptions.all_answered());
         // It is not asked for again on this connection, and a new market is.
-        lock(&memory).saw_order_in("BTC_USDT");
-        lock(&memory).saw_order_in("ETH_USDT");
+        lock(&memory).saw_order_in("BTC_USDT", 1);
+        lock(&memory).saw_order_in("ETH_USDT", 1);
         feed.subscriptions.follow(&lock(&memory));
         assert_eq!(
             feed.subscriptions.next(Duration::ZERO),
