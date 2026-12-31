@@ -17,7 +17,6 @@ use super::mapping::{
     self, compound_id, fill_from, is_uuid, order_body, order_from, parse_id, trade_side,
     update_body,
 };
-use super::paging::{self, Frontier, Listed, MarketRead};
 use super::wire::{FeesDto, OrderDto, TradeDto, opt_decimal, value_ms};
 use crate::adapter::Connection;
 use crate::error::{BrokerError, ErrorKind, Result};
@@ -30,6 +29,7 @@ use crate::model::types::{
     ClientOrderId, LiveFill, LiveOrder, OrderDraft, OrderId, OrderKind, OrderSize, OrderStatus,
     OrderType, ProductId, Side, TimeInForce,
 };
+use crate::paging::{self, Frontier, Listed, MarketRead};
 
 /// The most Bitvavo lists in one answer of orders or trades.
 const MAX_PAGE: u32 = 1000;

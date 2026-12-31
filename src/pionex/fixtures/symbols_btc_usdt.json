@@ -1,0 +1,1 @@
+{"result":true,"data":{"symbols":[{"symbol":"BTC_USDT","type":"SPOT","baseCurrency":"BTC","quoteCurrency":"USDT","basePrecision":6,"quotePrecision":2,"amountPrecision":8,"minAmount":"10","minTradeSize":"0.000001","maxTradeSize":"1000","minTradeDumping":"0.000001","maxTradeDumping":"100","enable":true,"buyCeiling":"1.1","sellFloor":"0.9"}]},"timestamp":1798723535184}
