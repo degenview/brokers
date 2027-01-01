@@ -22,6 +22,8 @@
 //!   USDT-M perpetual futures, read only (margin, positions, orders, fills), real and demo.
 //! * `bitget` (feature `bitget`): Bitget spot (Unified Trading Account), over its REST API and
 //!   private WebSocket.
+//! * `forexcom` (feature `forexcom`): FOREX.com margin accounts, read only (margin, positions,
+//!   stop and limit orders, trades); its account is polled.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -59,6 +61,8 @@ pub mod bitvavo;
 pub mod bybit;
 #[cfg(feature = "coinbase")]
 pub mod coinbase;
+#[cfg(feature = "forexcom")]
+pub mod forexcom;
 #[cfg(feature = "kraken")]
 pub mod kraken;
 #[cfg(feature = "okx")]
@@ -68,13 +72,18 @@ pub mod robinhood;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-#[cfg(any(feature = "coinbase", feature = "bitpanda", feature = "bingx"))]
+#[cfg(any(
+    feature = "coinbase",
+    feature = "bitpanda",
+    feature = "bingx",
+    feature = "forexcom"
+))]
 mod time;
 
 pub use adapter::{
     AccountModel, Broker, ClientIdRules, Clock, Connection, CredentialField, Descriptor, Env,
-    FieldChoice, FieldKind, MarketRef, ProductResolution, Session, StreamHandle, StreamTiming,
-    SystemClock,
+    FieldChoice, FieldKind, MarketRef, ProductResolution, Session, SharedSessions, StreamHandle,
+    StreamTiming, SystemClock,
 };
 pub use error::{BrokerError, ErrorKind, Result};
 pub use model::capabilities::{Capabilities, Tradability};
@@ -113,6 +122,7 @@ mod guard_tests {
                             || name == "bybit"
                             || name == "bingx"
                             || name == "bitget"
+                            || name == "forexcom"
                     })
                 {
                     continue;
@@ -155,6 +165,7 @@ mod guard_tests {
                 "bybit",
                 "bingx",
                 "bitget",
+                "forexcom",
             ] {
                 assert!(
                     !lower.contains(name),

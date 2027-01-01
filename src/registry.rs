@@ -35,6 +35,8 @@ pub fn all() -> Vec<&'static dyn Broker> {
         &crate::bitget::Bitget,
         #[cfg(feature = "bitget")]
         &crate::bitget::BitgetDemo,
+        #[cfg(feature = "forexcom")]
+        &crate::forexcom::ForexCom,
         #[cfg(feature = "alpaca")]
         &crate::alpaca::Alpaca,
         #[cfg(feature = "alpaca")]

@@ -22,7 +22,8 @@ pub enum MarginMode {
 }
 
 /// One open position. Identified by account, market and side: a venue in hedge mode can hold a
-/// long and a short in one market at the same time.
+/// long and a short in one market at the same time. A venue that keeps every trade open on its own
+/// lists one per trade, told apart by id.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Position {
     pub account: AccountId,

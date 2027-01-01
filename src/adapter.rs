@@ -209,12 +209,31 @@ impl StreamTiming {
     }
 }
 
+/// The session tokens the application holds for logins, for a broker that opens a session with the
+/// account's password and may end it when the same login opens another. Whatever else in the
+/// program signs in with that login shares the token through this, so that one does not put the
+/// other out.
+pub trait SharedSessions: Send + Sync {
+    /// The token held for these credentials, unless it is `stale` (one the broker no longer
+    /// takes). Otherwise the one `open` signs in for, which is held from then on. Hold a lock
+    /// across `open`, so that callers who ask together send one sign-in. An `Auth` or
+    /// `Permission` error from `open` is a refused login, which must not be sent again at once.
+    fn token(
+        &self,
+        broker: BrokerId,
+        credentials: &Credentials,
+        stale: Option<&str>,
+        open: &mut dyn FnMut() -> Result<String>,
+    ) -> Result<String>;
+}
+
 /// The environment a connection runs in.
 #[derive(Clone)]
 pub struct Env {
     pub clock: Arc<dyn Clock>,
     pub stream_timing: StreamTiming,
     network: Arc<dyn Network>,
+    sessions: Option<Arc<dyn SharedSessions>>,
     base_url: Option<String>,
     ws_url: Option<String>,
     request_gap: Option<Duration>,
@@ -226,6 +245,7 @@ impl Default for Env {
             clock: Arc::new(SystemClock),
             stream_timing: StreamTiming::default(),
             network: Arc::new(Direct),
+            sessions: None,
             base_url: None,
             ws_url: None,
             request_gap: None,
@@ -245,6 +265,19 @@ impl Env {
     pub fn with_network(mut self, network: Arc<dyn Network>) -> Self {
         self.network = network;
         self
+    }
+
+    /// Shares session tokens with the rest of the application (see [`SharedSessions`]). Without
+    /// this, each connection keeps the session it opens to itself.
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: Arc<dyn SharedSessions>) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    /// What [`Env::with_sessions`] set.
+    pub fn sessions(&self) -> Option<&Arc<dyn SharedSessions>> {
+        self.sessions.as_ref()
     }
 
     /// The network connections are made through ([`Direct`] unless [`Env::with_network`] set one).
