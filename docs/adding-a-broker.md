@@ -30,13 +30,16 @@ change: it draws from the broker's `Descriptor` and the neutral model.
    * `place` is sent once. Any failure that leaves the outcome unknown (transport error, a 5xx, an
      unreadable 2xx) is `ErrorKind::OutcomeUnknown`.
    * `amend` changes the order in place, or reports an atomic replace. It never cancels and places.
+   * `executions_after` is optional (the default answers `Unsupported`): one market's trades oldest
+     first, for a ledger. Implement it only if the broker can continue from a given trade without
+     leaving any out; a row that cannot be read is an error, not skipped.
    * Money is `Decimal`, parsed from the broker's strings; never round an order.
 6. **Stream.** `open_stream` spawns a thread that turns the broker's account messages into
    `StreamEvent`s and reconnects by itself with `ws::Backoff`. Sign again on every reconnect.
 7. **Mock exchange.** A stateful fake (REST, and a WebSocket server if there is a stream) built from
    the broker's *published specification*, labelled constructed. Implement
    `testing::conformance::Exchange` over it and call `run_all` from a test: the adapter must pass
-   the same sixteen scenarios as every other.
+   the same scenarios as every other.
 8. **Docs.** `docs/<broker>.md`: what was verified, what was inferred, what is not implemented, and
    what could not be tested against the live service.
 
