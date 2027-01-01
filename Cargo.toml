@@ -3,7 +3,7 @@ name = "degenview-brokers"
 version = "0.15.2"
 edition = "2024"
 rust-version = "1.95"
-description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca (US stocks and ETFs), Bitvavo spot, Robinhood crypto, Bitpanda Fusion, Bybit, BingX and Bitget spot, and BingX perpetual futures (read only)."
+description = "A venue-neutral trading model and broker adapters for DegenView, with Coinbase Advanced Trade, Binance spot, Kraken spot, OKX spot, Alpaca and tastytrade (US stocks and ETFs), Bitvavo spot, Robinhood crypto, Bitpanda Fusion, Bybit, BingX and Bitget spot, and BingX perpetual futures (read only)."
 license = "GPL-3.0-only"
 repository = "https://github.com/degenview/brokers"
 readme = "README.md"
@@ -13,7 +13,7 @@ categories = ["api-bindings", "finance"]
 include = ["/src", "/docs", "/README.md", "/LICENSE", "/Cargo.toml"]
 
 [features]
-default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo", "robinhood", "bitpanda", "bybit", "bingx", "bitget"]
+default = ["coinbase", "binance", "kraken", "okx", "alpaca", "bitvavo", "robinhood", "bitpanda", "bybit", "bingx", "bitget", "tastytrade"]
 # The Coinbase Advanced Trade adapter (spot).
 coinbase = []
 # The Binance spot adapter (api.binance.com, HMAC keys).
@@ -36,6 +36,9 @@ bybit = []
 bingx = ["dep:flate2"]
 # The Bitget spot adapter (api.bitget.com, Unified Trading Account; key, secret and passphrase).
 bitget = []
+# The tastytrade adapter (US stocks and ETFs: live and sandbox accounts, OAuth client secret and
+# refresh token).
+tastytrade = []
 # A loopback mock exchange and the shared conformance scenarios, for this crate's tests and for
 # the application's. Never enable it in a shipped build.
 testing = []
@@ -85,6 +88,14 @@ required-features = ["testing", "bingx"]
 [[example]]
 name = "bitget_mock"
 required-features = ["testing", "bitget"]
+
+[[example]]
+name = "tastytrade_sandbox"
+required-features = ["testing", "tastytrade"]
+
+[[example]]
+name = "tastytrade_mock"
+required-features = ["testing", "tastytrade"]
 
 [[example]]
 name = "bybit_testnet"

@@ -65,10 +65,17 @@ pub mod kraken;
 pub mod okx;
 #[cfg(feature = "robinhood")]
 pub mod robinhood;
+#[cfg(feature = "tastytrade")]
+pub mod tastytrade;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-#[cfg(any(feature = "coinbase", feature = "bitpanda", feature = "bingx"))]
+#[cfg(any(
+    feature = "coinbase",
+    feature = "bitpanda",
+    feature = "bingx",
+    feature = "tastytrade"
+))]
 mod time;
 
 pub use adapter::{
@@ -113,6 +120,7 @@ mod guard_tests {
                             || name == "bybit"
                             || name == "bingx"
                             || name == "bitget"
+                            || name == "tastytrade"
                     })
                 {
                     continue;
@@ -155,6 +163,7 @@ mod guard_tests {
                 "bybit",
                 "bingx",
                 "bitget",
+                "tastytrade",
             ] {
                 assert!(
                     !lower.contains(name),

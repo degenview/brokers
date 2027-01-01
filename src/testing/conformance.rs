@@ -2,6 +2,7 @@
 //! broker's mock exchange. A new adapter implements [`Exchange`] over its mock and runs
 //! [`run_all`]; nothing here names a broker.
 
+use rust_decimal::Decimal;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -87,6 +88,28 @@ struct Fixture<'a> {
 }
 
 const WAIT: Duration = Duration::from_secs(8);
+
+/// The amounts a scenario fills, from the size of the adapter's own order: all of it, a part, and
+/// an earlier, smaller part.
+struct Fills {
+    whole: Decimal,
+    part: Decimal,
+    less: Decimal,
+}
+
+impl Fills {
+    fn of(exchange: &dyn Exchange) -> Self {
+        let whole = exchange
+            .draft()
+            .base_size()
+            .expect("the draft is sized in the base asset");
+        Self {
+            whole,
+            part: whole * Decimal::new(4, 1),
+            less: whole * Decimal::new(1, 1),
+        }
+    }
+}
 
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
@@ -288,15 +311,16 @@ fn connects_and_reads_the_account(exchange: &dyn Exchange) {
 }
 
 fn place_partial_fill_fill(exchange: &dyn Exchange) {
+    let fill = Fills::of(exchange);
     let f = Fixture::start(exchange);
     f.wait_live();
     let id = f.place();
 
-    exchange.change_order(&id, "OPEN", "0.0004", true);
+    exchange.change_order(&id, "OPEN", &fill.part.to_string(), true);
     f.wait_order(&id, "the partial fill", |v| {
-        v.order.filled_size.to_string() == "0.0004"
+        v.order.filled_size == fill.part
     });
-    exchange.change_order(&id, "FILLED", "0.001", true);
+    exchange.change_order(&id, "FILLED", &fill.whole.to_string(), true);
     f.wait_order(&id, "the fill", |v| v.order.status == OrderStatus::Filled);
     wait_until("the fills to be read", || f.snapshot().fills.len() == 2);
 
@@ -314,20 +338,21 @@ fn place_partial_fill_fill(exchange: &dyn Exchange) {
 }
 
 fn duplicate_and_stale_stream_events(exchange: &dyn Exchange) {
+    let fill = Fills::of(exchange);
     let f = Fixture::start(exchange);
     f.wait_live();
     let id = f.place();
-    exchange.change_order(&id, "OPEN", "0.0004", true);
+    exchange.change_order(&id, "OPEN", &fill.part.to_string(), true);
     f.wait_order(&id, "the partial fill", |v| {
-        v.order.filled_size.to_string() == "0.0004"
+        v.order.filled_size == fill.part
     });
     // The same event three more times, then an older state arriving late.
     for _ in 0..3 {
-        exchange.announce_again(&id, "OPEN", "0.0004");
+        exchange.announce_again(&id, "OPEN", &fill.part.to_string());
     }
-    exchange.announce_again(&id, "OPEN", "0.0001");
-    exchange.change_order(&id, "FILLED", "0.001", true);
-    exchange.announce_again(&id, "OPEN", "0.0004"); // "still open" after it filled
+    exchange.announce_again(&id, "OPEN", &fill.less.to_string());
+    exchange.change_order(&id, "FILLED", &fill.whole.to_string(), true);
+    exchange.announce_again(&id, "OPEN", &fill.part.to_string()); // "still open" after it filled
     f.wait_order(&id, "the fill", |v| v.order.status == OrderStatus::Filled);
     std::thread::sleep(Duration::from_millis(150));
     let view = f.order(&id).expect("the order");
@@ -337,8 +362,7 @@ fn duplicate_and_stale_stream_events(exchange: &dyn Exchange) {
         "a finished order stays finished"
     );
     assert_eq!(
-        view.order.filled_size.to_string(),
-        "0.001",
+        view.order.filled_size, fill.whole,
         "the filled amount never goes down"
     );
     assert_eq!(
@@ -385,11 +409,12 @@ fn cancel_is_requested_not_done(exchange: &dyn Exchange) {
 }
 
 fn cancel_races_with_a_fill(exchange: &dyn Exchange) {
+    let fill = Fills::of(exchange);
     let f = Fixture::start(exchange);
     f.wait_live();
     let id = f.place();
     // The order fills at the exchange; nothing has told us yet; the user clicks cancel.
-    exchange.change_order(&id, "FILLED", "0.001", false);
+    exchange.change_order(&id, "FILLED", &fill.whole.to_string(), false);
     exchange.cancel_will_fail_because_filled();
     let results = f
         .runtime
@@ -475,13 +500,14 @@ fn an_invalid_order_is_not_sent(exchange: &dyn Exchange) {
 }
 
 fn a_stream_drop_resyncs(exchange: &dyn Exchange) {
+    let fill = Fills::of(exchange);
     let f = Fixture::start(exchange);
     f.wait_live();
     let id = f.place();
     let connections = exchange.stream_connections();
     exchange.drop_stream();
     // While the stream is down the order fills; no message says so.
-    exchange.change_order(&id, "FILLED", "0.001", false);
+    exchange.change_order(&id, "FILLED", &fill.whole.to_string(), false);
     wait_until("a second stream connection", || {
         exchange.stream_connections() > connections
     });
@@ -502,10 +528,11 @@ fn a_stream_drop_resyncs(exchange: &dyn Exchange) {
 }
 
 fn waking_from_sleep_resyncs(exchange: &dyn Exchange) {
+    let fill = Fills::of(exchange);
     let f = Fixture::start(exchange);
     f.wait_live();
     let id = f.place();
-    exchange.change_order(&id, "FILLED", "0.001", false);
+    exchange.change_order(&id, "FILLED", &fill.whole.to_string(), false);
     // A long gap between two ticks: the machine slept.
     f.clock.advance(60_000);
     f.wait_order(&id, "the fill to be found after waking", |v| {

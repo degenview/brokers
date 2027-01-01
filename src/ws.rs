@@ -9,8 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use tungstenite::client::IntoClientRequest;
+use tungstenite::http::{HeaderValue, header};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 
+use crate::http::USER_AGENT;
 use crate::net::{Network, Route, dial_failure};
 
 pub type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -59,8 +62,14 @@ pub fn connect(
     stream
         .set_write_timeout(Some(CONNECT_TIMEOUT))
         .map_err(|error| error.to_string())?;
+    let mut request = url
+        .into_client_request()
+        .map_err(|error| error.to_string())?;
+    request
+        .headers_mut()
+        .insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
     let (mut socket, _) =
-        tungstenite::client_tls(url, stream).map_err(|error| error.to_string())?;
+        tungstenite::client_tls(request, stream).map_err(|error| error.to_string())?;
     set_timeouts(&mut socket, read_timeout).map_err(|error| error.to_string())?;
     Ok((socket, route))
 }
@@ -285,6 +294,32 @@ mod tests {
     use super::*;
     use crate::net::{Proxy, ProxyProtocol};
     use crate::testing::network::ScriptedNetwork;
+
+    #[test]
+    fn the_handshake_says_which_client_it_is() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buffer = [0_u8; 256];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buffer[..n]),
+                }
+            }
+            String::from_utf8_lossy(&got).to_ascii_lowercase()
+        });
+        // Closed without an answer, so the connect fails; only what was sent matters.
+        assert!(connect(&url, Duration::from_secs(1), &crate::net::Direct).is_err());
+        let sent = server.join().unwrap();
+        assert!(
+            sent.contains(&format!("user-agent: {USER_AGENT}\r\n")),
+            "{sent}"
+        );
+    }
 
     #[test]
     fn urls_split_into_host_and_port() {

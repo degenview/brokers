@@ -39,6 +39,10 @@ pub fn all() -> Vec<&'static dyn Broker> {
         &crate::alpaca::Alpaca,
         #[cfg(feature = "alpaca")]
         &crate::alpaca::AlpacaPaper,
+        #[cfg(feature = "tastytrade")]
+        &crate::tastytrade::Tastytrade,
+        #[cfg(feature = "tastytrade")]
+        &crate::tastytrade::TastytradeSandbox,
     ]
 }
 

@@ -23,6 +23,10 @@ use crate::error::{BrokerError, ErrorKind, Result};
 use crate::net::{self, Network, Route};
 use crate::scrub::Scrubber;
 
+/// What every request and socket handshake says it is, in the `product/version` form that some
+/// brokers insist on.
+pub(crate) const USER_AGENT: &str = concat!("degenview-brokers/", env!("CARGO_PKG_VERSION"));
+
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 /// A read is attempted this many times in all.
@@ -199,7 +203,7 @@ fn build_agent(route: &Route, network: Arc<dyn Network>) -> Result<ureq::Agent, 
         .max_redirects(0)
         .max_redirects_will_error(false)
         .http_status_as_error(false)
-        .user_agent(concat!("degenview-brokers/", env!("CARGO_PKG_VERSION")))
+        .user_agent(USER_AGENT)
         .proxy(net::to_ureq(route)?)
         .build();
     Ok(ureq::Agent::with_parts(
@@ -795,6 +799,12 @@ fn error_fields(body: &str) -> (Option<String>, Option<String>) {
     if let Some(code) = number("errorCode").or_else(|| text("errorCode")) {
         return (text("error").or_else(|| text("message")), Some(code));
     }
+    // The words and the code nested in an `error` object, with each problem of a refused request
+    // listed under `errors` (`{"error": {"code", "message", "errors": [{"code", "message"}]}}`):
+    // the listed ones say what is wrong, the outer one often only that something is.
+    if let Some(inner @ Value::Object(_)) = map.get("error") {
+        return nested_error_fields(inner);
+    }
     // A code may be text (`UNAUTHENTICATED`) or a number (`-2010`).
     let code = text("code")
         .or_else(|| text("error"))
@@ -805,6 +815,44 @@ fn error_fields(body: &str) -> (Option<String>, Option<String>) {
             .or_else(|| text("error_description")),
         code,
     )
+}
+
+/// [`error_fields`] of a body that keeps both in an `error` object.
+fn nested_error_fields(error: &Value) -> (Option<String>, Option<String>) {
+    let field = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let listed = error
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    // Some list `{domain, reason}` instead of `{code, message}`.
+    let words: Vec<String> = listed
+        .iter()
+        .filter_map(|each| {
+            field(each, "message").or_else(|| {
+                let reason = field(each, "reason")?;
+                Some(match field(each, "domain") {
+                    Some(domain) => format!("{domain}: {reason}"),
+                    None => reason,
+                })
+            })
+        })
+        .collect();
+    let code = listed
+        .first()
+        .and_then(|each| field(each, "code"))
+        .or_else(|| field(error, "code"));
+    let message = if words.is_empty() {
+        field(error, "message")
+    } else {
+        Some(words.join(" "))
+    };
+    (message, code)
 }
 
 /// `text` with the value of every `signature=` parameter taken out.
@@ -1519,6 +1567,26 @@ mod route_tests {
             without_signature("GET /x?a=1&signature=0123abcdEF9 bad uri, signature=ff"),
             "GET /x?a=1&signature=… bad uri, signature=…"
         );
+    }
+
+    #[test]
+    fn a_nested_error_object_is_read_and_its_listed_problems_win() {
+        let (message, code) = error_fields(
+            r#"{"error":{"code":"preflight_check_failure","message":"Preflight checks failed","errors":[{"code":"a","message":"First."},{"code":"b","message":"Second."}]}}"#,
+        );
+        assert_eq!(message.as_deref(), Some("First. Second."));
+        assert_eq!(code.as_deref(), Some("a"));
+        let (message, _) = error_fields(
+            r#"{"error":{"message":"Validation failed","errors":[{"domain":"price","reason":"is not a multiple of the tick"}]}}"#,
+        );
+        assert_eq!(
+            message.as_deref(),
+            Some("price: is not a multiple of the tick")
+        );
+        let (message, code) =
+            error_fields(r#"{"error":{"code":"not_found","message":"No such order"}}"#);
+        assert_eq!(message.as_deref(), Some("No such order"));
+        assert_eq!(code.as_deref(), Some("not_found"));
     }
 
     #[test]

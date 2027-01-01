@@ -1,7 +1,7 @@
 # Brokers Crate
 
 Broker adapters and a trading model for [DegenView](https://github.com/degenview/degenview).
-Coinbase Advanced Trade, Binance, Kraken, OKX, Bitvavo, Bitpanda Fusion, Bybit, BingX and Bitget (spot), Robinhood (crypto) and Alpaca (US stocks and ETFs). Blocking Rust: no UI, no database, no async runtime.
+Coinbase Advanced Trade, Binance, Kraken, OKX, Bitvavo, Bitpanda Fusion, Bybit, BingX and Bitget (spot), Robinhood (crypto), and Alpaca and tastytrade (US stocks and ETFs). Blocking Rust: no UI, no database, no async runtime.
 
 ## Responsibilities
 
@@ -55,6 +55,8 @@ for a permission that would allow it.
 | `okx` | real, `experimental` | API key + secret key + passphrase: `api_key`, `secret_key` and `passphrase` |
 | `alpaca` | real, `experimental` | API key ID + secret key: `key_id` and `secret_key` (a live-account key) |
 | `alpaca-paper` | none (`real_money = false`), `experimental` | the same two fields, from a paper account |
+| `tastytrade` | real, `experimental` | OAuth client secret + refresh token: `client_secret`, `refresh_token`, and `account_number` with more than one account |
+| `tastytrade-sandbox` | **simulated**, `experimental` | the same fields, from a sandbox user (no prices) |
 | `bitvavo` | real, `experimental` | API key + API secret: `api_key` and `api_secret` (View + Trade, never Withdraw) |
 | `robinhood` | real, `experimental`, `us_only` (US customers) | Crypto Trading API key and your Ed25519 private key: `api_key` and `private_key` |
 | `bitpanda` | real, `experimental` | Bitpanda Fusion API key: `api_key` (Read + Trade, never Transfer) |
@@ -63,7 +65,7 @@ for a permission that would allow it.
 | `bitget` | real, `experimental` | Bitget (global, spot, Unified Trading Account) API key: `api_key`, `secret_key` and `passphrase` (read-only, or read and write on Unified account trade; never Withdrawal or a transfer) |
 | `bitget-demo` | **simulated**, `experimental` | Bitget demo trading (same feature): a Demo API key, secret key and passphrase |
 
-Details and what was verified: [docs/coinbase.md](docs/coinbase.md), [docs/binance.md](docs/binance.md), [docs/kraken.md](docs/kraken.md), [docs/okx.md](docs/okx.md), [docs/alpaca.md](docs/alpaca.md), [docs/bitvavo.md](docs/bitvavo.md), [docs/robinhood.md](docs/robinhood.md), [docs/bitpanda.md](docs/bitpanda.md), [docs/bybit.md](docs/bybit.md), [docs/bingx.md](docs/bingx.md), [docs/bitget.md](docs/bitget.md).
+Details and what was verified: [docs/coinbase.md](docs/coinbase.md), [docs/binance.md](docs/binance.md), [docs/kraken.md](docs/kraken.md), [docs/okx.md](docs/okx.md), [docs/alpaca.md](docs/alpaca.md), [docs/bitvavo.md](docs/bitvavo.md), [docs/robinhood.md](docs/robinhood.md), [docs/bitpanda.md](docs/bitpanda.md), [docs/bybit.md](docs/bybit.md), [docs/bingx.md](docs/bingx.md), [docs/bitget.md](docs/bitget.md), [docs/tastytrade.md](docs/tastytrade.md).
 Adding a broker: [docs/adding-a-broker.md](docs/adding-a-broker.md).
 
 ## Example
