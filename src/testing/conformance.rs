@@ -12,7 +12,7 @@ use crate::model::pending::{MemoryJournal, PendingJournal};
 use crate::model::reducer::{Notice, NoticeKind};
 use crate::model::types::{OrderDraft, OrderId, OrderStatus};
 use crate::runtime::{
-    BrokerRuntime, BrokerSnapshot, NoticeSink, PendingState, RuntimeConfig, Status, Waker,
+    BrokerRuntime, BrokerSnapshot, LookedUp, NoticeSink, PendingState, RuntimeConfig, Status, Waker,
 };
 use crate::secret::Credentials;
 use crate::testing::ManualClock;
@@ -58,7 +58,7 @@ impl Waker for CountingWaker {
 }
 
 #[derive(Default)]
-struct Notices(Mutex<Vec<Notice>>);
+pub(super) struct Notices(pub Mutex<Vec<Notice>>);
 
 impl NoticeSink for Notices {
     fn notice(&self, notice: Notice) {
@@ -67,7 +67,7 @@ impl NoticeSink for Notices {
 }
 
 impl Notices {
-    fn kinds(&self) -> Vec<NoticeKind> {
+    pub fn kinds(&self) -> Vec<NoticeKind> {
         self.0
             .lock()
             .expect("notices")
@@ -77,18 +77,18 @@ impl Notices {
     }
 }
 
-struct Fixture<'a> {
-    exchange: &'a dyn Exchange,
-    runtime: BrokerRuntime,
+pub(super) struct Fixture<'a> {
+    pub exchange: &'a dyn Exchange,
+    pub runtime: BrokerRuntime,
     journal: Arc<MemoryJournal>,
-    notices: Arc<Notices>,
+    pub notices: Arc<Notices>,
     waker: Arc<CountingWaker>,
     clock: Arc<ManualClock>,
 }
 
 const WAIT: Duration = Duration::from_secs(8);
 
-fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+pub(super) fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
         if ready() {
@@ -100,7 +100,7 @@ fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
 }
 
 impl<'a> Fixture<'a> {
-    fn start(exchange: &'a dyn Exchange) -> Self {
+    pub fn start(exchange: &'a dyn Exchange) -> Self {
         Self::start_with(exchange, Arc::new(MemoryJournal::new()))
     }
 
@@ -126,11 +126,11 @@ impl<'a> Fixture<'a> {
         }
     }
 
-    fn snapshot(&self) -> Arc<BrokerSnapshot> {
+    pub fn snapshot(&self) -> Arc<BrokerSnapshot> {
         self.runtime.snapshot()
     }
 
-    fn wait_live(&self) {
+    pub fn wait_live(&self) {
         wait_until("the runtime to go live", || self.snapshot().is_live());
     }
 
@@ -142,7 +142,7 @@ impl<'a> Fixture<'a> {
             .cloned()
     }
 
-    fn wait_order(
+    pub fn wait_order(
         &self,
         id: &str,
         what: &str,
@@ -165,7 +165,7 @@ impl<'a> Fixture<'a> {
     }
 
     /// The account the runtime trades in (empty until it has connected).
-    fn account(&self) -> crate::model::types::AccountId {
+    pub fn account(&self) -> crate::model::types::AccountId {
         self.snapshot()
             .account
             .as_ref()
@@ -230,6 +230,10 @@ pub fn run_all(fresh: impl Fn() -> Box<dyn Exchange>) {
             an_order_never_placed_is_announced_once,
         ),
         (
+            "setting the clock settles nothing",
+            setting_the_clock_settles_nothing,
+        ),
+        (
             "a wanted price is read and never shown once old",
             a_wanted_price_is_read_and_never_shown_once_old,
         ),
@@ -269,7 +273,11 @@ fn connects_and_reads_the_account(exchange: &dyn Exchange) {
     f.wait_live();
     let snapshot = f.snapshot();
     assert!(snapshot.session.is_some());
-    assert!(!snapshot.balances.is_empty(), "balances are read");
+    // Where trades are made on margin there are no assets to list.
+    assert!(
+        !snapshot.balances.is_empty() || exchange.broker().descriptor().positions,
+        "balances are read"
+    );
     assert!(!snapshot.products.is_empty(), "the market list is read");
     assert!(
         snapshot
@@ -435,7 +443,10 @@ fn a_lost_reply_is_reconciled(exchange: &dyn Exchange) {
         1,
         "the order is now shown"
     );
-    assert!(f.journal.unresolved(f.broker_id()).unwrap().is_empty());
+    // It may have been listed before it was looked up.
+    wait_until("the record to be closed", || {
+        f.journal.unresolved(f.broker_id()).unwrap().is_empty()
+    });
     assert_eq!(exchange.order_posts(), 1, "reconciling sends nothing");
     f.runtime.stop();
 }
@@ -538,23 +549,31 @@ fn a_revoked_key_stops_trading(exchange: &dyn Exchange) {
 
 fn a_rate_limit_does_not_resend_an_order(exchange: &dyn Exchange) {
     let f = Fixture::start(exchange);
-    f.wait_live();
-    exchange.rate_limit_next(1);
-    match f.runtime.submit(exchange.draft(), f.account()).wait() {
-        Err(error) => {
-            assert!(
+    for _ in 0..10 {
+        f.wait_live();
+        exchange.rate_limit_next(1);
+        match f.runtime.submit(exchange.draft(), f.account()).wait() {
+            // A background read took the one rate-limited answer and orders are paused until it has
+            // been made again: refused before anything was sent.
+            Err(error) if error.kind == ErrorKind::Transient && exchange.order_posts() == 0 => {
+                exchange.rate_limit_next(0);
+                continue;
+            }
+            Err(error) => assert!(
                 matches!(
                     error.kind,
                     ErrorKind::RateLimited { .. } | ErrorKind::OutcomeUnknown
                 ),
                 "{error:?}"
-            );
-            assert_eq!(exchange.order_posts(), 1, "one attempt, never repeated");
+            ),
+            // A background read took it and the order went through.
+            Ok(_) => {}
         }
-        // A background read took the one rate-limited answer; the order went through once.
-        Ok(_) => assert_eq!(exchange.order_posts(), 1),
+        assert_eq!(exchange.order_posts(), 1, "one attempt, never repeated");
+        f.runtime.stop();
+        return;
     }
-    f.runtime.stop();
+    panic!("the order never got its turn");
 }
 
 fn an_unreadable_journal_blocks_new_orders_but_not_cancels(exchange: &dyn Exchange) {
@@ -674,6 +693,7 @@ fn an_order_never_placed_is_announced_once(exchange: &dyn Exchange) {
             draft: exchange.draft(),
             // Just sent, so it is not yet believed to be missing.
             created_ms: SystemClock.now_ms(),
+            expires_ms: None,
         })
         .unwrap();
     let f = Fixture::start_with(exchange, journal);
@@ -704,6 +724,35 @@ fn an_order_never_placed_is_announced_once(exchange: &dyn Exchange) {
     f.runtime.stop();
 }
 
+/// Somebody sets the computer's clock an hour ahead, and back: no time has passed, and an order that
+/// was just sent may still be live. (A broker that reads the time of a request may refuse the key
+/// meanwhile. That settles nothing either.)
+fn setting_the_clock_settles_nothing(exchange: &dyn Exchange) {
+    use crate::adapter::{Clock, SystemClock};
+    use crate::model::pending::PendingSubmission;
+    let journal = Arc::new(MemoryJournal::new());
+    let broker = exchange.broker().descriptor().id;
+    journal
+        .record(&PendingSubmission {
+            broker,
+            account: exchange.account(),
+            client_id: crate::model::types::ClientOrderId::new("just-sent"),
+            draft: exchange.draft(),
+            created_ms: SystemClock.now_ms(),
+            expires_ms: None,
+        })
+        .unwrap();
+    let f = Fixture::start_with(exchange, journal);
+    f.wait_live();
+    for step in [3_600_000, -3_600_000] {
+        f.clock.set_ahead(step);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(f.journal.unresolved(broker).unwrap().len(), 1, "{step}");
+        assert!(f.notices.kinds().is_empty(), "{step}");
+    }
+    f.runtime.stop();
+}
+
 fn a_failed_lookup_keeps_the_unconfirmed_order(exchange: &dyn Exchange) {
     use crate::adapter::{Clock, SystemClock};
     use crate::model::pending::{PendingJournal, PendingSubmission};
@@ -718,6 +767,7 @@ fn a_failed_lookup_keeps_the_unconfirmed_order(exchange: &dyn Exchange) {
             draft: exchange.draft(),
             // Just sent: an older one that is not listed is believed not to have been placed.
             created_ms: SystemClock.now_ms(),
+            expires_ms: None,
         })
         .unwrap();
     let f = Fixture::start_with(exchange, journal);
@@ -729,6 +779,15 @@ fn a_failed_lookup_keeps_the_unconfirmed_order(exchange: &dyn Exchange) {
     // The lookup fails (the key stops working): the order may still be live, so it stays listed
     // and recorded. It is not "gone" just because one lookup did not answer.
     exchange.revoke_key();
+    // Where orders can be read without the key the answer is that it is not listed yet.
+    let look_up = f.runtime.look_up(client_id.clone(), f.account()).wait();
+    assert!(
+        match &look_up {
+            Ok(found) => *found == LookedUp::NotListedYet,
+            Err(error) => error.kind != ErrorKind::NotFound,
+        },
+        "{look_up:?}"
+    );
     let error = f
         .runtime
         .retry(client_id.clone(), f.account())

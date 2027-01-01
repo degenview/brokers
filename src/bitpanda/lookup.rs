@@ -95,6 +95,8 @@ fn is_of(order: &OrderDto, draft: &OrderDraft) -> bool {
         return false;
     }
     match draft.kind {
+        // Never sent from here.
+        OrderKind::Trigger { .. } => false,
         OrderKind::Market { size } => order.kind == "Market" && size_of(order) == Some(size),
         OrderKind::Limit {
             base_size, price, ..

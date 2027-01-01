@@ -30,6 +30,7 @@ pub fn spec_from(pair: &PairDto, now_ms: i64) -> Option<ProductSpec> {
         quote: pair.quote_asset.to_ascii_uppercase(),
         display_name: id,
         price_increment: positive(&pair.tick_size).unwrap_or(Decimal::ZERO),
+        price_figures: None,
         base_increment: size_increment,
         quote_increment: positive(&pair.amount_increment).unwrap_or(Decimal::ZERO),
         // The smallest size is one step; the smallest order is stated as money.
@@ -135,6 +136,7 @@ pub fn order_from(order: &OrderDto) -> Option<LiveOrder> {
         created_ms: time(&order.created_at),
         updated_ms: time(&order.updated_at),
         reason: None,
+        acts_on: Default::default(),
         stop_triggered: false,
     })
 }
@@ -154,6 +156,7 @@ pub fn fill_from(trade: &TradeDto) -> Option<LiveFill> {
             .unwrap_or(Decimal::ZERO),
         liquidity: None,
         time_ms: trade.executed_at.as_deref().and_then(parse_rfc3339_ms)?,
+        cause: Default::default(),
     })
 }
 
@@ -171,6 +174,7 @@ pub fn order_body(draft: &OrderDraft) -> Result<Value> {
         )),
     };
     match draft.kind {
+        OrderKind::Trigger { .. } => return Err(OrderDraft::needs_a_position()),
         OrderKind::Market { size } => {
             body["type"] = "Market".into();
             match size {

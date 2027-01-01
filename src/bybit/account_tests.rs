@@ -398,6 +398,8 @@ fn a_classic_account_reads_its_spot_wallet_and_gets_limit_orders_only() {
         kind: OrderKind::Market {
             size: OrderSize::Base("0.001".parse().unwrap()),
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     let error = connection
         .place(&market, &ClientOrderId::new("c1"))

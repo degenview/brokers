@@ -565,6 +565,7 @@ impl OrderState {
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
             reason: self.reason.clone(),
+            acts_on: Default::default(),
             stop_triggered: order_type == OrderType::StopLimit
                 && (self.triggered || self.cum_qty > Decimal::ZERO),
         })

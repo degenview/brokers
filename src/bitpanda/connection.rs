@@ -228,6 +228,7 @@ impl Connection for BitpandaConnection {
             native_edit: false,
             atomic_replace: false,
             brackets: false,
+            margin: None,
         }
     }
 

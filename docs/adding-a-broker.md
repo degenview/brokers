@@ -27,16 +27,29 @@ change: it draws from the broker's `Descriptor` and the neutral model.
    `fills`, `find_by_client_id`, `fee_summary`, `open_stream`.
    * A broker that keeps no id of yours answers `find_by_client_id` with `Unsupported` and
      overrides `find_pending`, which gets the whole recorded order (`docs/bitpanda.md`).
+   * A lookup that has to search by time starts from the record's date, which is by this computer's
+     clock. Look well before it as well: "not found" closes the record as never placed.
+   * Where an order needs something read before it is sent (a price to bound it with), that belongs in
+     `prepare`; `place_prepared` then sends and reads nothing.
+   * If your orders carry a time after which the broker refuses them, say it in `order_deadline_ms`
+     and the broker's own time in `venue_now_ms`, never this computer's: an order that is not listed is
+     then called never placed only after that end. Without them two minutes of waiting decide.
    * `place` is sent once. Any failure that leaves the outcome unknown (transport error, a 5xx, an
      unreadable 2xx) is `ErrorKind::OutcomeUnknown`.
    * `amend` changes the order in place, or reports an atomic replace. It never cancels and places.
+   * Where positions are traded on margin: `positions`, `positions_in`, `margin`, `market_margin` and
+     `set_leverage`, the `position` part of the preview, and `Capabilities::margin`
+     ([margin-trading.md](margin-trading.md)). Where positions are only read, the first and the third.
+     Say in `LiveOrder::acts_on` what the broker states about the position an order is for, and nothing
+     it does not.
    * Money is `Decimal`, parsed from the broker's strings; never round an order.
 6. **Stream.** `open_stream` spawns a thread that turns the broker's account messages into
    `StreamEvent`s and reconnects by itself with `ws::Backoff`. Sign again on every reconnect.
 7. **Mock exchange.** A stateful fake (REST, and a WebSocket server if there is a stream) built from
    the broker's *published specification*, labelled constructed. Implement
    `testing::conformance::Exchange` over it and call `run_all` from a test: the adapter must pass
-   the same sixteen scenarios as every other.
+   the same scenarios as every other. One that trades on margin implements `MarginExchange` too and
+   passes `testing::margin_conformance`.
 8. **Docs.** `docs/<broker>.md`: what was verified, what was inferred, what is not implemented, and
    what could not be tested against the live service.
 

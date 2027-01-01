@@ -3,8 +3,9 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use super::position::PositionPreview;
 use super::types::{
-    AccountId, LiveOrder, OrderId, OrderSize, OrderStatus, ProductId, ProductSpec, Side,
+    AccountId, Approved, LiveOrder, OrderId, OrderSize, OrderStatus, ProductId, ProductSpec, Side,
 };
 
 /// A problem the broker found with an order or an edit before it was placed. Shown inline.
@@ -28,6 +29,11 @@ pub struct OrderPreview {
     pub estimated_average_price: Option<Decimal>,
     /// Estimated slippage as a fraction (0.001 is 0.1%).
     pub slippage: Option<Decimal>,
+    /// The worst price a market order may trade at, where the venue is given one. It belongs in
+    /// [`Approved`](super::types::Approved) of the order that is sent.
+    pub worst_price: Option<Decimal>,
+    /// What the order does to the position in its market, where there are positions.
+    pub position: Option<PositionPreview>,
     /// The broker will refuse the order for these reasons.
     pub problems: Vec<Problem>,
     /// The broker will accept it but wants the user to know.
@@ -37,6 +43,18 @@ pub struct OrderPreview {
 impl OrderPreview {
     pub fn is_acceptable(&self) -> bool {
         self.problems.is_empty()
+    }
+
+    /// What a user who was shown this agrees to by sending the order. It belongs in
+    /// [`OrderDraft::approved`](crate::model::types::OrderDraft::approved).
+    pub fn approved(&self) -> Approved {
+        let position = self.position.as_ref();
+        Approved {
+            worst_price: self.worst_price,
+            effect: position.map(|p| p.effect),
+            held: position.map(|p| p.before.map_or(Decimal::ZERO, |(_, size)| size)),
+            margin: position.and_then(|p| p.terms),
+        }
     }
 }
 

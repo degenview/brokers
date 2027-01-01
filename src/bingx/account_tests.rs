@@ -223,6 +223,8 @@ fn a_key_that_cannot_trade_says_so_and_one_that_can_withdraw_is_flagged() {
             tif: TimeInForce::GoodTilCancelled,
             post_only: false,
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     let error = connection
         .place(
@@ -334,6 +336,8 @@ fn an_order_is_previewed_from_the_prices_and_the_fee_rates() {
             tif: TimeInForce::GoodTilCancelled,
             post_only: false,
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     let preview = connection.preview(&limit).unwrap();
     // The price is below the ask, so it rests: the maker rate (0.0008 in the fake) is paid.

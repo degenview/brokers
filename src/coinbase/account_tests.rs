@@ -18,6 +18,7 @@ use crate::model::pending::{MemoryJournal, PendingJournal, PendingSubmission};
 use crate::model::reducer::Notice;
 use crate::model::types::{AccountId, BrokerId, ClientOrderId, OrderStatus, ProductId};
 use crate::runtime::{BrokerRuntime, NoticeSink, RuntimeConfig, Waker};
+use crate::submit::SETTLE_MS;
 use crate::testing::ManualClock;
 use crate::testing::conformance::Exchange;
 
@@ -46,7 +47,14 @@ fn exchange(portfolio: &str) -> CoinbaseExchange {
 }
 
 fn start(exchange: &CoinbaseExchange, journal: &Arc<MemoryJournal>) -> BrokerRuntime {
-    let clock = Arc::new(ManualClock::new(0));
+    start_at(exchange, journal, Arc::new(ManualClock::new(0)))
+}
+
+fn start_at(
+    exchange: &CoinbaseExchange,
+    journal: &Arc<MemoryJournal>,
+    clock: Arc<ManualClock>,
+) -> BrokerRuntime {
     let config = RuntimeConfig::new(
         exchange.env(clock),
         journal.clone(),
@@ -90,6 +98,7 @@ fn record(
         draft: exchange.draft(),
         // Long past the settle time: a lookup that finds nothing would be believed.
         created_ms: LONG_AGO_MS,
+        expires_ms: None,
     };
     journal.record(&entry).unwrap();
     entry
@@ -169,9 +178,14 @@ fn another_accounts_record_is_not_settled_deleted_shown_or_retried() {
     assert_eq!(journal.unresolved(BROKER).unwrap().len(), 1);
     runtime.stop();
 
-    // A, back again, looks the order up and settles it: it is its record.
-    let runtime = start(&a, &journal);
+    // A, back again, looks the order up and settles it: it is its record. However old it says it
+    // is, this program has only just seen it, so it waits first.
+    let clock = Arc::new(ManualClock::new(0));
+    let runtime = start_at(&a, &journal, clock.clone());
     wait_live(&runtime);
+    let_reconcile_run();
+    assert_eq!(journal.unresolved(BROKER).unwrap().len(), 1, "not yet");
+    clock.advance(SETTLE_MS);
     wait_until("A to settle its own record", || {
         journal.unresolved(BROKER).unwrap().is_empty()
     });
@@ -213,6 +227,7 @@ fn an_account_still_reconciles_its_own_records() {
         // Sent just now: a lookup that finds nothing is not believed yet, so only finding the
         // order closes the record.
         created_ms: SystemClock.now_ms(),
+        expires_ms: None,
     };
     journal.record(&entry).unwrap();
     // The exchange did take it.

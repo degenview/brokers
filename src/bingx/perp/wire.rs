@@ -112,6 +112,13 @@ pub struct SwapOrderDto {
     pub client_order_id: String,
     #[serde(deserialize_with = "text")]
     pub side: String,
+    /// `LONG` or `SHORT` in hedge mode, `BOTH` in one-way mode.
+    #[serde(deserialize_with = "text")]
+    pub position_side: String,
+    /// In one-way mode. The reference's list of an order's fields leaves it out, and says elsewhere
+    /// that the endpoints may disagree about it: without it an order says nothing of the kind.
+    #[serde(deserialize_with = "text")]
+    pub reduce_only: String,
     #[serde(rename = "type", deserialize_with = "text")]
     pub kind: String,
     #[serde(deserialize_with = "text")]

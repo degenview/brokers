@@ -167,6 +167,7 @@ pub fn order_params(
     ];
     let mut time_in_force = None;
     match &draft.kind {
+        OrderKind::Trigger { .. } => return Err(OrderDraft::needs_a_position()),
         OrderKind::Market { size } => {
             let OrderSize::Base(quantity) = size else {
                 return Err(BrokerError::unsupported(
@@ -360,6 +361,7 @@ pub fn order_from(txid: &str, dto: &OrderDto, product: PairLookup<'_>) -> Option
         created_ms: (created > 0).then_some(created),
         updated_ms: (closed > 0).then_some(closed),
         reason: reason_text(&dto.reason),
+        acts_on: Default::default(),
         stop_triggered: kind == OrderType::StopLimit
             && (has_flag(&dto.misc, "stopped")
                 || has_flag(&dto.misc, "touched")
@@ -401,6 +403,7 @@ pub fn fill_from(txid: &str, dto: &TradeDto, product: PairLookup<'_>) -> Option<
             Liquidity::Taker
         }),
         time_ms: seconds_to_ms(dto.time),
+        cause: Default::default(),
     })
 }
 
@@ -492,6 +495,7 @@ pub fn spec_from(key: &str, dto: &AssetPairDto, now_ms: i64) -> Option<(ProductS
         quote: quote.clone(),
         display_name: id,
         price_increment,
+        price_figures: None,
         base_increment,
         // No amount to spend is sent, so this step is never used to place anything.
         quote_increment: decimals(dto.cost_decimals).unwrap_or_else(|| Decimal::new(1, 8)),
@@ -526,6 +530,8 @@ mod tests {
             product: ProductId::new("BTC/USD"),
             side,
             kind,
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 

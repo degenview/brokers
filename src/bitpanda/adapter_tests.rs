@@ -14,7 +14,8 @@ use crate::model::types::{
     ClientOrderId, OrderDraft, OrderId, OrderKind, OrderSize, OrderStatus, ProductId, Side,
     StopDirection, TimeInForce,
 };
-use crate::submit::{self, Reconciled, SETTLE_MS};
+use crate::submit::{self, Reconciled, SETTLE, SETTLE_MS};
+use crate::testing::FixedClock;
 
 fn connect(exchange: &FakeFusion) -> Box<dyn Connection> {
     let env = Env::default()
@@ -39,6 +40,8 @@ fn limit(side: Side, size: &str, price: &str) -> OrderDraft {
             tif: TimeInForce::GoodTilCancelled,
             post_only: false,
         },
+        approved: Default::default(),
+        reduce_only: false,
     }
 }
 
@@ -49,6 +52,8 @@ fn spend(amount: &str) -> OrderDraft {
         kind: OrderKind::Market {
             size: OrderSize::Quote(d(amount)),
         },
+        approved: Default::default(),
+        reduce_only: false,
     }
 }
 
@@ -59,6 +64,7 @@ fn pending(draft: OrderDraft, created_ms: i64) -> PendingSubmission {
         client_id: ClientOrderId::new("c-1"),
         draft,
         created_ms,
+        expires_ms: None,
     }
 }
 
@@ -135,6 +141,8 @@ fn a_preview_refuses_what_would_be_refused() {
             direction: StopDirection::Up,
             tif: TimeInForce::GoodTilCancelled,
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     for draft in [
         limit(Side::Buy, "1", "50000"),
@@ -297,13 +305,26 @@ fn a_retried_order_whose_reply_is_lost_is_waited_for_again() {
     exchange.with_state(|s| s.drop_reply_after_create = true);
     let sent = now();
     let rules = super::DESCRIPTOR.client_id;
-    let error =
-        submit::retry(connection.as_ref(), &journal, &rules, &entry, sent).expect_err("lost again");
+    let error = submit::retry(
+        connection.as_ref(),
+        &journal,
+        &rules,
+        &entry,
+        SETTLE,
+        &FixedClock(sent),
+    )
+    .expect_err("lost again");
     assert_eq!(error.kind, ErrorKind::OutcomeUnknown);
     let kept = journal.unresolved(super::ID).unwrap();
     assert_eq!(kept[0].created_ms, sent);
     assert!(matches!(
-        submit::reconcile(connection.as_ref(), &journal, &kept[0], sent + 1_000).unwrap(),
+        submit::reconcile(
+            connection.as_ref(),
+            &journal,
+            &kept[0],
+            Duration::from_secs(1)
+        )
+        .unwrap(),
         Reconciled::Placed(_)
     ));
 }

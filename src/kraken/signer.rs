@@ -85,6 +85,11 @@ impl KrakenSigner {
         self.offset_ms.store(offset_ms, Ordering::SeqCst);
     }
 
+    /// A moment of this computer's clock on Kraken's, as far as it is known.
+    pub fn as_server_ms(&self, local_ms: i64) -> i64 {
+        local_ms.saturating_add(self.offset_ms.load(Ordering::SeqCst))
+    }
+
     /// Kraken's clock now, as far as it is known, in milliseconds.
     pub fn server_now_ms(&self) -> i64 {
         self.clock.now_ms() + self.offset_ms.load(Ordering::SeqCst)
@@ -338,7 +343,7 @@ mod tests {
             last = next;
         }
         // A clock that jumps back (a manual step, an NTP correction) does not lower it.
-        clock.advance(-3_600_000);
+        clock.set_ahead(-3_600_000);
         assert!(signer.next_nonce() > last);
         // A measured offset moves it forward with the clock, and only forward.
         let signer = KrakenSigner::new("k", DOC_KEY, Arc::new(SystemClock)).unwrap();

@@ -119,6 +119,7 @@ pub fn order_body(draft: &OrderDraft, td_mode: &str, client_id: &str) -> Result<
     body.insert("side".into(), json!(side_text(draft.side)));
     body.insert("clOrdId".into(), json!(client_id));
     match &draft.kind {
+        OrderKind::Trigger { .. } => return Err(OrderDraft::needs_a_position()),
         OrderKind::Market { size } => {
             let OrderSize::Base(quantity) = size else {
                 return Err(BrokerError::unsupported(
@@ -296,6 +297,7 @@ pub fn order_from(dto: &OrderDto) -> Option<LiveOrder> {
         created_ms: (created > 0).then_some(created),
         updated_ms: (updated > 0).then_some(updated),
         reason: cancel_reason(&dto.cancel_source),
+        acts_on: Default::default(),
         stop_triggered: false,
     })
 }
@@ -323,6 +325,7 @@ pub fn fill_from(dto: &FillDto) -> Option<LiveFill> {
             _ => None,
         },
         time_ms: parse_ms(&dto.fill_time),
+        cause: Default::default(),
     })
 }
 
@@ -373,6 +376,7 @@ pub fn spec_from(dto: &InstrumentDto, now_ms: i64) -> Option<ProductSpec> {
         quote: dto.quote_ccy.clone(),
         display_name: format!("{}/{}", dto.base_ccy, dto.quote_ccy),
         price_increment,
+        price_figures: None,
         base_increment,
         // No amount to spend is sent, so this step is never used to place anything.
         quote_increment: Decimal::new(1, 8),
@@ -399,6 +403,8 @@ mod tests {
             product: ProductId::new("BTC-USDT"),
             side,
             kind,
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 

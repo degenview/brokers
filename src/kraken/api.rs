@@ -60,6 +60,11 @@ impl Api {
         }
     }
 
+    /// A moment of this computer's clock on Kraken's, as far as it is known.
+    pub fn as_server_ms(&self, local_ms: i64) -> i64 {
+        self.signer.as_server_ms(local_ms)
+    }
+
     /// A public read (`/0/public/<name>`). Repeated on a transient failure.
     pub fn public(&self, name: &str, query: &[(&str, &str)]) -> Result<Value> {
         let path = format!("/0/public/{name}");

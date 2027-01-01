@@ -176,6 +176,8 @@ impl RobinhoodConnection {
             slippage: None,
             problems,
             warnings,
+            worst_price: None,
+            position: None,
         })
     }
 
@@ -522,6 +524,7 @@ fn fills_of(order: &OrderDto) -> Vec<LiveFill> {
                 },
                 liquidity: None,
                 time_ms,
+                cause: Default::default(),
             }
         })
         .collect()

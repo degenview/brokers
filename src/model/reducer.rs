@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use rust_decimal::Decimal;
 
-use super::types::{LiveFill, LiveOrder, OrderId, OrderStatus};
+use super::types::{FillCause, LiveFill, LiveOrder, OrderId, OrderSize, OrderStatus, OrderType};
 
 /// Where an update came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +62,11 @@ pub enum NoticeKind {
     /// An order sent whose answer was lost turned out not to exist: looked up long enough, the
     /// broker does not have it. Its `order` is what was sent, under the client order id.
     NotPlaced,
+    /// The exchange closed a position, or part of it, for want of margin. The notice's `order` is
+    /// made from those trades: there was no order of the account's.
+    Liquidated,
+    /// The exchange closed a position in profit against an insolvent account's. `order` as above.
+    AutoDeleveraged,
 }
 
 /// Something worth telling the user, produced once.
@@ -128,6 +133,33 @@ fn is_stale(existing: &LiveOrder, incoming: &LiveOrder, source: Source) -> bool 
     false
 }
 
+/// What the exchange did, as an order, for telling the user so.
+fn forced_order(fill: &LiveFill) -> LiveOrder {
+    LiveOrder {
+        id: fill.order_id.clone(),
+        client_id: None,
+        product: fill.product.clone(),
+        side: fill.side,
+        order_type: OrderType::Market,
+        status: OrderStatus::Filled,
+        tif: None,
+        size: Some(OrderSize::Base(fill.size)),
+        limit_price: None,
+        stop_price: None,
+        stop_direction: None,
+        post_only: false,
+        filled_size: fill.size,
+        filled_value: Decimal::ZERO,
+        average_price: Some(fill.price),
+        fees: fill.fee,
+        created_ms: Some(fill.time_ms),
+        updated_ms: Some(fill.time_ms),
+        reason: None,
+        acts_on: Default::default(),
+        stop_triggered: false,
+    }
+}
+
 /// Finished orders kept for display after they leave the working set.
 const KEEP_FINISHED: usize = 50;
 const KEEP_FILLS: usize = 1000;
@@ -141,6 +173,8 @@ pub struct Book {
     fills: Vec<LiveFill>,
     fill_ids: HashSet<String>,
     notified: HashSet<(OrderId, NoticeKind, String)>,
+    /// The orders the exchange made by itself, added up from their trades.
+    forced: BTreeMap<OrderId, (NoticeKind, LiveOrder)>,
 }
 
 impl Book {
@@ -268,6 +302,46 @@ impl Book {
             self.fill_ids.remove(&dropped.id);
         }
         true
+    }
+
+    /// The notices of trades the exchange made by itself, one for each of its orders. `fills` are
+    /// trades not given before. When more of an order's trades come in a later read, its notice is
+    /// given again with the whole of it, under the same order.
+    pub fn note_forced(&mut self, fills: &[LiveFill]) -> Vec<Notice> {
+        let mut touched: Vec<OrderId> = Vec::new();
+        for fill in fills {
+            let kind = match fill.cause {
+                FillCause::Order => continue,
+                FillCause::Liquidation => NoticeKind::Liquidated,
+                FillCause::AutoDeleveraging => NoticeKind::AutoDeleveraged,
+            };
+            match self.forced.get_mut(&fill.order_id) {
+                Some((_, order)) => {
+                    order.filled_size = order.filled_size.saturating_add(fill.size);
+                    order.size = Some(OrderSize::Base(order.filled_size));
+                    order.updated_ms = Some(fill.time_ms);
+                    // Several prices: none of them is the order's.
+                    if order.average_price != Some(fill.price) {
+                        order.average_price = None;
+                    }
+                }
+                None => {
+                    self.forced
+                        .insert(fill.order_id.clone(), (kind, forced_order(fill)));
+                }
+            }
+            if !touched.contains(&fill.order_id) {
+                touched.push(fill.order_id.clone());
+            }
+        }
+        touched
+            .iter()
+            .filter_map(|id| self.forced.get(id))
+            .map(|(kind, order)| Notice {
+                kind: *kind,
+                order: order.clone(),
+            })
+            .collect()
     }
 
     pub fn fills(&self) -> &[LiveFill] {
@@ -414,12 +488,45 @@ mod tests {
             created_ms: Some(1_000),
             updated_ms: Some(1_000),
             reason: None,
+            acts_on: Default::default(),
             stop_triggered: false,
         }
     }
 
     fn kinds(applied: &Applied) -> Vec<NoticeKind> {
         applied.notices.iter().map(|n| n.kind).collect()
+    }
+
+    /// A liquidation trades in parts, and a read may come between two of them.
+    #[test]
+    fn a_forced_order_read_in_two_parts_is_told_again_with_the_whole_of_it() {
+        let part = |id: &str, order: &str, size: &str, cause| LiveFill {
+            id: id.to_owned(),
+            order_id: OrderId::new(order),
+            product: ProductId::new("BTC"),
+            side: Side::Sell,
+            price: d("100"),
+            size: d(size),
+            fee: Decimal::ZERO,
+            liquidity: None,
+            time_ms: 1,
+            cause,
+        };
+        let mut book = Book::new();
+        let forced = FillCause::Liquidation;
+        let first = book.note_forced(&[
+            part("1", "9", "0.2", forced),
+            part("2", "8", "1", FillCause::Order),
+        ]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, NoticeKind::Liquidated);
+        assert_eq!(first[0].order.filled_size, d("0.2"));
+        let more =
+            book.note_forced(&[part("3", "9", "0.3", forced), part("4", "9", "0.1", forced)]);
+        assert_eq!(more.len(), 1);
+        assert_eq!(more[0].order.id, first[0].order.id);
+        assert_eq!(more[0].order.filled_size, d("0.6"));
+        assert!(book.note_forced(&[]).is_empty());
     }
 
     #[test]
@@ -738,6 +845,7 @@ mod tests {
             fee: Decimal::ZERO,
             liquidity: None,
             time_ms: time,
+            cause: Default::default(),
         };
         assert!(book.apply_fill(fill("t2", 20)));
         assert!(book.apply_fill(fill("t1", 10)));
@@ -767,6 +875,7 @@ mod tests {
             fee: d(fee),
             liquidity: None,
             time_ms: 10,
+            cause: Default::default(),
         };
         // Listed before it settled: no fee yet.
         assert!(book.apply_fill(fill("0", "100")));

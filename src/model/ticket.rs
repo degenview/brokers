@@ -13,8 +13,10 @@ use rust_decimal::Decimal;
 
 use super::capabilities::Capabilities;
 use super::orders::FeeSummary;
+use super::position::{Position, ReduceProblem, effect_of, position_of, reduce_problem};
 use super::types::{
-    Balance, OrderDraft, OrderKind, OrderSize, ProductSpec, Quote, Side, StopDirection, TimeInForce,
+    Balance, OrderDraft, OrderKind, OrderSize, PositionEffect, ProductSpec, Quote, Side,
+    StopDirection, TimeInForce, TriggerRole,
 };
 use super::validate::{self, Field, Shortfall};
 
@@ -23,6 +25,9 @@ pub enum TicketKind {
     Market,
     Limit,
     StopLimit,
+    /// A stop loss or take profit on an open position, at the stop price. It has no other price and
+    /// no time in force, and only ever reduces.
+    Protection(TriggerRole),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -58,6 +63,9 @@ pub struct TicketDraft {
     pub stop_text: String,
     pub tif: TicketTif,
     pub post_only: bool,
+    /// Whether the order may only make a position smaller. `None` until somebody chose: then it
+    /// does where that is what it would do ([`TicketDraft::only_reduces`]).
+    pub reduce_only: Option<bool>,
 }
 
 impl TicketDraft {
@@ -71,6 +79,7 @@ impl TicketDraft {
             stop_text: String::new(),
             tif: TicketTif::GoodTilCancelled,
             post_only: false,
+            reduce_only: None,
         }
     }
 
@@ -82,6 +91,7 @@ impl TicketDraft {
         match kind {
             TicketKind::Market => {}
             TicketKind::Limit => draft.price_text = text,
+            TicketKind::Protection(_) => draft.stop_text = text,
             TicketKind::StopLimit => {
                 draft.stop_text = text.clone();
                 draft.price_text = text;
@@ -97,6 +107,8 @@ pub struct TicketContext<'a> {
     pub caps: &'a Capabilities,
     pub quote: Option<&'a Quote>,
     pub balances: &'a [Balance],
+    /// The open positions, at a venue that has them.
+    pub positions: &'a [Position],
     pub fees: Option<&'a FeeSummary>,
     pub now_ms: i64,
 }
@@ -112,6 +124,8 @@ pub enum TicketProblem {
     NoStopReference,
     /// The market's rules refuse it.
     Rule(validate::Issue),
+    /// The order may only reduce a position, and there is none it could reduce like this.
+    Reduce(ReduceProblem),
     /// The account cannot afford it. Advisory: fees are left out and a market price is a guess.
     Funds(Shortfall),
 }
@@ -172,6 +186,17 @@ fn number(text: &str, field: TicketField, issues: &mut Vec<TicketIssue>) -> Opti
     }
 }
 
+/// Whether an order would reduce or close a position that is open now, and can be limited to that.
+fn makes_smaller(draft: &OrderDraft, ctx: &TicketContext) -> bool {
+    ctx.caps.allows_reduce_only()
+        && draft.base_size().is_some_and(|size| {
+            matches!(
+                effect_of(position_of(draft, ctx.positions), draft.side, size),
+                PositionEffect::Reduces | PositionEffect::Closes
+            )
+        })
+}
+
 /// The price a stop is compared with: the last trade, else the middle of the book.
 fn reference_for_stop(quote: Option<&Quote>) -> Option<Decimal> {
     let quote = quote?;
@@ -210,6 +235,15 @@ impl TicketDraft {
                     post_only: self.post_only,
                 })
             }
+            TicketKind::Protection(role) => {
+                let trigger = number(&self.stop_text, TicketField::StopPrice, &mut issues);
+                size.zip(trigger)
+                    .map(|(base_size, trigger_price)| OrderKind::Trigger {
+                        base_size,
+                        trigger_price,
+                        role,
+                    })
+            }
             TicketKind::StopLimit => {
                 let stop = number(&self.stop_text, TicketField::StopPrice, &mut issues);
                 let limit = number(&self.price_text, TicketField::LimitPrice, &mut issues);
@@ -244,13 +278,34 @@ impl TicketDraft {
             }
         };
         match kind {
-            Some(kind) if issues.is_empty() => Ok(OrderDraft {
-                product: ctx.spec.id.clone(),
-                side: self.side,
-                kind,
-            }),
+            Some(kind) if issues.is_empty() => {
+                let draft = OrderDraft {
+                    product: ctx.spec.id.clone(),
+                    side: self.side,
+                    kind,
+                    approved: Default::default(),
+                    reduce_only: matches!(self.kind, TicketKind::Protection(_)),
+                };
+                Ok(OrderDraft {
+                    reduce_only: draft.reduce_only
+                        || self
+                            .reduce_only
+                            .unwrap_or_else(|| makes_smaller(&draft, ctx)),
+                    ..draft
+                })
+            }
             _ => Err(issues),
         }
+    }
+
+    /// Whether the order this ticket means may only make a position smaller: what was chosen, else
+    /// that it does where it would. An order that waits would open a position the other way if the
+    /// one it was meant for went first, to a stop loss, say.
+    pub fn only_reduces(&self, ctx: &TicketContext) -> bool {
+        self.build(ctx).map_or_else(
+            |_| self.reduce_only.unwrap_or_default(),
+            |draft| draft.reduce_only,
+        )
     }
 
     /// Everything wrong with the ticket as typed, field by field: what does not parse, then what
@@ -276,6 +331,16 @@ impl TicketDraft {
                 })
                 .collect();
         if issues.is_empty()
+            && draft.reduce_only
+            && let Some(size) = draft.base_size()
+            && let Some(problem) =
+                reduce_problem(position_of(&draft, ctx.positions), draft.side, size)
+        {
+            issues.push(issue(TicketField::Size, TicketProblem::Reduce(problem)));
+        }
+        // On margin an order is not paid from a balance: the venue's preview says what it needs.
+        if issues.is_empty()
+            && ctx.caps.margin.is_none()
             && let Some(short) =
                 validate::funds_shortfall(ctx.spec, &draft, ctx.balances, self.reference_price(ctx))
         {
@@ -304,6 +369,7 @@ impl TicketDraft {
         };
         let reference = match &draft.kind {
             OrderKind::Market { .. } => self.reference_price(ctx),
+            OrderKind::Trigger { trigger_price, .. } => Some(*trigger_price),
             OrderKind::Limit { price, .. } => Some(*price),
             OrderKind::StopLimit { limit_price, .. } => Some(*limit_price),
         };
@@ -364,6 +430,7 @@ mod tests {
             quote: "USD".to_owned(),
             display_name: "BTC-USD".to_owned(),
             price_increment: d("0.01"),
+            price_figures: None,
             base_increment: d("0.00000001"),
             quote_increment: d("0.01"),
             base_min: d("0.00001"),
@@ -386,6 +453,7 @@ mod tests {
             native_edit: true,
             atomic_replace: false,
             brackets: false,
+            margin: None,
         }
     }
 
@@ -419,6 +487,7 @@ mod tests {
             caps: &caps,
             quote: Some(&quote),
             balances: &balances,
+            positions: &[],
             fees: Some(&fees),
             now_ms: NOW,
         })
@@ -430,6 +499,136 @@ mod tests {
             price_text: price.to_owned(),
             ..TicketDraft::new(Side::Buy)
         }
+    }
+
+    #[test]
+    fn a_ticket_on_margin_is_held_against_the_position_and_not_against_a_balance() {
+        use crate::model::capabilities::MarginCaps;
+        use crate::model::position::PositionSide;
+        use crate::model::types::{AccountId, ProductId};
+        let spec = spec();
+        let mut caps = caps();
+        caps.margin = Some(MarginCaps {
+            reduce_only: true,
+            leverage: true,
+        });
+        let long = Position {
+            account: AccountId::new("a"),
+            id: None,
+            product: ProductId::new(spec.id.as_str()),
+            side: PositionSide::Long,
+            size: d("0.5"),
+            closable_size: None,
+            entry_price: d("100"),
+            mark_price: None,
+            liquidation_price: None,
+            leverage: None,
+            margin_mode: None,
+            margin: None,
+            unrealized_pnl: None,
+            realized_pnl: None,
+            settle_asset: "USD".to_owned(),
+        };
+        let problems = |side, size: &str, reduce_only, positions: &[Position]| {
+            let mut ticket = TicketDraft::new(side);
+            ticket.size_text = size.to_owned();
+            ticket.price_text = "100".to_owned();
+            ticket.reduce_only = Some(reduce_only);
+            let ctx = TicketContext {
+                spec: &spec,
+                caps: &caps,
+                quote: None,
+                balances: &[],
+                positions,
+                fees: None,
+                now_ms: spec.fetched_ms,
+            };
+            assert_eq!(
+                ticket.build(&ctx).map(|draft| draft.reduce_only),
+                Ok(reduce_only)
+            );
+            ticket
+                .issues(&ctx)
+                .into_iter()
+                .map(|issue| issue.problem)
+                .collect::<Vec<_>>()
+        };
+        let open = std::slice::from_ref(&long);
+        // No balance at all, and no complaint about one.
+        assert!(problems(Side::Buy, "3", false, &[]).is_empty());
+        assert!(problems(Side::Sell, "3", false, open).is_empty());
+        assert!(problems(Side::Sell, "0.5", true, open).is_empty());
+        assert_eq!(
+            problems(Side::Sell, "0.6", true, open),
+            [TicketProblem::Reduce(ReduceProblem::TooLarge {
+                open: d("0.5")
+            })]
+        );
+        assert_eq!(
+            problems(Side::Sell, "0.1", true, &[]),
+            [TicketProblem::Reduce(ReduceProblem::NoPosition)]
+        );
+        assert_eq!(
+            problems(Side::Buy, "0.1", true, open),
+            [TicketProblem::Reduce(ReduceProblem::SameSide)]
+        );
+
+        // Nobody chose: it only reduces where that is what it would do, and grows or turns a
+        // position round where it is meant to.
+        let ctx = TicketContext {
+            spec: &spec,
+            caps: &caps,
+            quote: None,
+            balances: &[],
+            positions: open,
+            fees: None,
+            now_ms: spec.fetched_ms,
+        };
+        for (side, size, chosen, only_reduces) in [
+            (Side::Sell, "0.5", None, true),
+            (Side::Sell, "0.2", None, true),
+            (Side::Sell, "0.6", None, false),
+            (Side::Buy, "0.2", None, false),
+            (Side::Sell, "0.2", Some(false), false),
+            (Side::Buy, "0.2", Some(true), true),
+        ] {
+            let mut ticket = TicketDraft::new(side);
+            ticket.size_text = size.to_owned();
+            ticket.price_text = "100".to_owned();
+            ticket.reduce_only = chosen;
+            assert_eq!(ticket.only_reduces(&ctx), only_reduces, "{side:?} {size}");
+            assert_eq!(ticket.build(&ctx).unwrap().reduce_only, only_reduces);
+        }
+        let flat = TicketContext {
+            positions: &[],
+            ..ctx
+        };
+        let mut ticket = TicketDraft::new(Side::Sell);
+        ticket.size_text = "0.2".to_owned();
+        ticket.price_text = "100".to_owned();
+        assert!(!ticket.only_reduces(&flat), "nothing to reduce");
+
+        // Protection only reduces, whatever the ticket's switch says.
+        caps.order_types.push(OrderType::StopMarket);
+        let mut stop = TicketDraft::new(Side::Sell);
+        stop.kind = TicketKind::Protection(TriggerRole::StopLoss);
+        stop.size_text = "0.5".to_owned();
+        let ctx = TicketContext {
+            spec: &spec,
+            caps: &caps,
+            quote: None,
+            balances: &[],
+            positions: open,
+            fees: None,
+            now_ms: spec.fetched_ms,
+        };
+        assert_eq!(stop.issues(&ctx)[0].field, TicketField::StopPrice);
+        stop.stop_text = "90".to_owned();
+        assert!(stop.issues(&ctx).is_empty(), "{:?}", stop.issues(&ctx));
+        let built = stop.build(&ctx).unwrap();
+        assert!(built.reduce_only);
+        assert_eq!(built.order_type(), OrderType::StopMarket);
+        assert_eq!(stop.estimate(&ctx).notional, Some(d("45")));
     }
 
     #[test]
@@ -474,6 +673,7 @@ mod tests {
                 caps,
                 quote: Some(quote),
                 balances,
+                positions: &[],
                 fees: None,
                 now_ms: NOW,
             }
@@ -504,6 +704,7 @@ mod tests {
             caps: &caps,
             quote: Some(&quote),
             balances: &balances,
+            positions: &[],
             fees: None,
             now_ms: NOW,
         };
@@ -623,6 +824,7 @@ mod tests {
             caps: &caps,
             quote: None,
             balances: &[],
+            positions: &[],
             fees: None,
             now_ms: NOW,
         };

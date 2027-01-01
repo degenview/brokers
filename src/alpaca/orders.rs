@@ -647,6 +647,8 @@ impl AlpacaConnection {
                         tif: order.tif.unwrap_or(TimeInForce::GoodTilCancelled),
                         post_only: false,
                     },
+                    approved: Default::default(),
+                    reduce_only: false,
                 },
                 bid,
                 ask,

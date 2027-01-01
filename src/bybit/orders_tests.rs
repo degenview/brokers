@@ -37,6 +37,8 @@ fn limit(side: Side, price: &str, size: &str) -> OrderDraft {
             tif: TimeInForce::GoodTilCancelled,
             post_only: false,
         },
+        approved: Default::default(),
+        reduce_only: false,
     }
 }
 
@@ -106,6 +108,8 @@ fn market_orders_say_which_coin_their_size_is_in() {
             product: ProductId::new("BTCUSDT"),
             side: Side::Buy,
             kind: OrderKind::Market { size },
+            approved: Default::default(),
+            reduce_only: false,
         };
         connection
             .place(&draft, &ClientOrderId::new(format!("m-{unit}")))
@@ -148,6 +152,8 @@ fn a_market_order_reads_back_in_the_unit_it_was_placed_in() {
                     product: ProductId::new("BTCUSDT"),
                     side,
                     kind: OrderKind::Market { size },
+                    approved: Default::default(),
+                    reduce_only: false,
                 },
                 &ClientOrderId::new(format!("rb-{n}")),
             )
@@ -534,6 +540,8 @@ fn a_preview_is_an_estimate_from_the_book_and_the_fee_rates_and_asks_bybit_nothi
             direction: crate::model::types::StopDirection::Down,
             tif: TimeInForce::GoodTilCancelled,
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     assert_eq!(
         connection.preview(&stop).unwrap_err().kind,
@@ -854,7 +862,7 @@ fn an_answer_without_its_list_never_passes_for_an_order_that_is_not_there() {
 fn an_unconfirmed_order_stays_in_the_journal_while_lookups_come_back_without_lists() {
     use crate::model::pending::{MemoryJournal, PendingJournal, PendingSubmission};
     use crate::model::types::AccountId;
-    use crate::submit::{Reconciled, SETTLE_MS, reconcile};
+    use crate::submit::{Reconciled, SETTLE, reconcile};
 
     let fake = FakeBybit::start();
     let connection = connect(&fake);
@@ -866,9 +874,10 @@ fn an_unconfirmed_order_stays_in_the_journal_while_lookups_come_back_without_lis
         client_id: ClientOrderId::new("never-listed"),
         draft: limit(Side::Buy, "90000.00", "0.001"),
         created_ms: 0,
+        expires_ms: None,
     };
     journal.record(&entry).unwrap();
-    let late = SETTLE_MS * 2;
+    let late = SETTLE * 2;
     // Bybit answers 200 for both lookups, with no `result.list`.
     fake.with_state(|s| {
         s.omit_lists = vec![

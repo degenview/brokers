@@ -84,7 +84,9 @@ pub(super) fn estimate(
     };
     // Who pays which rate depends on whether the order takes from the book or rests on it.
     let takes = match &draft.kind {
-        OrderKind::Market { .. } | OrderKind::StopLimit { .. } => Some(true),
+        OrderKind::Market { .. } | OrderKind::StopLimit { .. } | OrderKind::Trigger { .. } => {
+            Some(true)
+        }
         OrderKind::Limit {
             tif,
             post_only,
@@ -176,6 +178,8 @@ impl OkxConnection {
             slippage: None,
             problems: Vec::new(),
             warnings: Vec::new(),
+            worst_price: None,
+            position: None,
         })
     }
 
@@ -604,6 +608,8 @@ impl OkxConnection {
                         tif: order.tif.unwrap_or(TimeInForce::GoodTilCancelled),
                         post_only: order.post_only,
                     },
+                    approved: Default::default(),
+                    reduce_only: false,
                 };
                 let rates = self.rates_for(&order.product);
                 estimate(&draft, bid, ask, rates.as_ref())
@@ -742,6 +748,8 @@ mod estimate_tests {
                 tif,
                 post_only,
             },
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 
@@ -823,6 +831,8 @@ mod estimate_tests {
                 kind: OrderKind::Market {
                     size: OrderSize::Base(d("1")),
                 },
+                approved: Default::default(),
+                reduce_only: false,
             },
             None,
             Some(d("101")),

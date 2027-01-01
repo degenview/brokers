@@ -35,6 +35,8 @@ pub struct Account {
     pub permissions: Vec<i64>,
     /// Refuse the position list, as a key without the right to see it would be.
     pub refuse_positions: bool,
+    /// Refuse the position list as asked for too often, naming no time: that is a block of minutes.
+    pub block_positions: bool,
     /// Every request, as `METHOD path`.
     pub requests_seen: Vec<String>,
 }
@@ -172,6 +174,9 @@ fn route(account: &Account, path: &str, params: &[(String, String)]) -> Reply {
             100_004,
             "Permission denied as the API key was created without the permission",
         ),
+        "/openApi/swap/v2/user/positions" if account.block_positions => {
+            refusal(109_429, "too many requests")
+        }
         "/openApi/swap/v2/user/positions" => success(&Value::Array(account.positions.clone())),
         "/openApi/swap/v2/quote/premiumIndex" => {
             success(&json!([{"symbol": "BTC-USDT", "markPrice": "89875.0"}]))

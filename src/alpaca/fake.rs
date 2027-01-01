@@ -896,6 +896,8 @@ impl crate::testing::conformance::Exchange for AlpacaExchange {
                 tif: TimeInForce::Day,
                 post_only: false,
             },
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 

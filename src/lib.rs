@@ -22,6 +22,8 @@
 //!   USDT-M perpetual futures, read only (margin, positions, orders, fills), real and demo.
 //! * `bitget` (feature `bitget`): Bitget spot (Unified Trading Account), over its REST API and
 //!   private WebSocket.
+//! * `hyperliquid` (feature `hyperliquid`): Hyperliquid spot and perpetuals, signed with an API
+//!   wallet's key, over its info and exchange endpoints and its WebSocket.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -59,6 +61,8 @@ pub mod bitvavo;
 pub mod bybit;
 #[cfg(feature = "coinbase")]
 pub mod coinbase;
+#[cfg(feature = "hyperliquid")]
+pub mod hyperliquid;
 #[cfg(feature = "kraken")]
 pub mod kraken;
 #[cfg(feature = "okx")]
@@ -77,14 +81,17 @@ pub use adapter::{
     SystemClock,
 };
 pub use error::{BrokerError, ErrorKind, Result};
-pub use model::capabilities::{Capabilities, Tradability};
-pub use model::position::{MarginMode, MarginSummary, Position, PositionSide};
+pub use model::capabilities::{Capabilities, MarginCaps, Tradability};
+pub use model::position::{
+    Closes, LeverageChange, MarginMode, MarginSummary, MarginTerms, MarketMargin, Position,
+    PositionPreview, PositionSide,
+};
 pub use model::types::*;
 pub use model::validate;
 pub use net::{Direct, Network, Proxy, ProxyCredentials, ProxyProtocol, Route};
 pub use runtime::{
-    BrokerRuntime, BrokerSnapshot, NoticeSink, OrderBlock, Pending, PendingState, PendingView,
-    RuntimeConfig, Status, Waker,
+    BrokerRuntime, BrokerSnapshot, LookedUp, NoticeSink, OrderBlock, Pending, PendingState,
+    PendingView, RuntimeConfig, Status, Waker,
 };
 pub use rust_decimal::Decimal;
 pub use secret::{Credentials, MemorySecretStore, SecretStore, SecretStoreError};
@@ -113,6 +120,7 @@ mod guard_tests {
                             || name == "bybit"
                             || name == "bingx"
                             || name == "bitget"
+                            || name == "hyperliquid"
                     })
                 {
                     continue;
@@ -155,6 +163,7 @@ mod guard_tests {
                 "bybit",
                 "bingx",
                 "bitget",
+                "hyperliquid",
             ] {
                 assert!(
                     !lower.contains(name),

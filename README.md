@@ -1,7 +1,7 @@
 # Brokers Crate
 
 Broker adapters and a trading model for [DegenView](https://github.com/degenview/degenview).
-Coinbase Advanced Trade, Binance, Kraken, OKX, Bitvavo, Bitpanda Fusion, Bybit, BingX and Bitget (spot), Robinhood (crypto) and Alpaca (US stocks and ETFs). Blocking Rust: no UI, no database, no async runtime.
+Coinbase Advanced Trade, Binance, Kraken, OKX, Bitvavo, Bitpanda Fusion, Bybit, BingX, Bitget (spot), Hyperliquid (spot and perpetuals), Robinhood (crypto) and Alpaca (US stocks and ETFs). Blocking Rust: no UI, no database, no async runtime.
 
 ## Responsibilities
 
@@ -62,8 +62,13 @@ for a permission that would allow it.
 | `bingx` | real, `experimental` | BingX (global, spot) API key: `api_key` and `secret_key` (read-only plus spot trading, never Withdrawal or any Transfer) |
 | `bitget` | real, `experimental` | Bitget (global, spot, Unified Trading Account) API key: `api_key`, `secret_key` and `passphrase` (read-only, or read and write on Unified account trade; never Withdrawal or a transfer) |
 | `bitget-demo` | **simulated**, `experimental` | Bitget demo trading (same feature): a Demo API key, secret key and passphrase |
+| `hyperliquid` | real, `experimental` | Hyperliquid spot: the account's public address and an API wallet's private key: `account` and `api_wallet_key` (never the wallet's own key, which is refused) |
+| `hyperliquid-testnet` | none (`real_money = false`), `experimental` | the same two fields, for the test network |
+| `hyperliquid-perp` | real, `experimental` | Hyperliquid perpetuals, builders' markets included, with positions, leverage, stop loss and take profit: the same two fields |
+| `hyperliquid-perp-testnet` | none (`real_money = false`), `experimental` | Hyperliquid's own perpetuals on the test network, with positions, leverage, stop loss and take profit: `account` and `api_wallet_key` |
 
-Details and what was verified: [docs/coinbase.md](docs/coinbase.md), [docs/binance.md](docs/binance.md), [docs/kraken.md](docs/kraken.md), [docs/okx.md](docs/okx.md), [docs/alpaca.md](docs/alpaca.md), [docs/bitvavo.md](docs/bitvavo.md), [docs/robinhood.md](docs/robinhood.md), [docs/bitpanda.md](docs/bitpanda.md), [docs/bybit.md](docs/bybit.md), [docs/bingx.md](docs/bingx.md), [docs/bitget.md](docs/bitget.md).
+Details and what was verified: [docs/coinbase.md](docs/coinbase.md), [docs/binance.md](docs/binance.md), [docs/kraken.md](docs/kraken.md), [docs/okx.md](docs/okx.md), [docs/alpaca.md](docs/alpaca.md), [docs/bitvavo.md](docs/bitvavo.md), [docs/robinhood.md](docs/robinhood.md), [docs/bitpanda.md](docs/bitpanda.md), [docs/bybit.md](docs/bybit.md), [docs/bingx.md](docs/bingx.md), [docs/bitget.md](docs/bitget.md), [docs/hyperliquid.md](docs/hyperliquid.md).
+Positions, leverage and reduce-only orders: [docs/margin-trading.md](docs/margin-trading.md).
 Adding a broker: [docs/adding-a-broker.md](docs/adding-a-broker.md).
 
 ## Example
@@ -98,6 +103,7 @@ println!("{:?}, can send orders: {}", snapshot.status, snapshot.can_send_orders(
 
 * An order is never rounded; a value off its increment comes back with a suggestion.
 * A write is sent once and never retried. Unfinished means `OutcomeUnknown`, and a 409 on a write counts as unfinished.
+* An order that is about a position is sent only if it would still do to it what the user was told, and one that trades at once and only makes a position smaller must be reduce only. Leverage never changes with an order.
 * An unconfirmed order belongs to the account that sent it; another account's records are held untouched.
 * Requests go only to the broker's own host, redirects are not followed, and no secret reaches an error.
 * Connections go through the `Network` the application supplies (`Env::with_network`). A proxy never changes the target host and TLS ends at the broker, so a proxy sees the host name and encrypted bytes only. Nothing reads `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` on its own: the default is direct. The route is asked again for every request, and an open stream reconnects within about a second of a change.

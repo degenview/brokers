@@ -535,6 +535,7 @@ impl Connection for AlpacaConnection {
             native_edit: true,
             atomic_replace: true,
             brackets: false,
+            margin: None,
         }
     }
 }

@@ -578,6 +578,7 @@ impl Connection for BybitConnection {
             native_edit: true,
             atomic_replace: false,
             brackets: false,
+            margin: None,
         }
     }
 }

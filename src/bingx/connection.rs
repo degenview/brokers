@@ -576,6 +576,7 @@ impl Connection for BingxConnection {
             native_edit: false,
             atomic_replace: false,
             brackets: false,
+            margin: None,
         }
     }
 }

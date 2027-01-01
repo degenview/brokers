@@ -35,6 +35,14 @@ pub fn all() -> Vec<&'static dyn Broker> {
         &crate::bitget::Bitget,
         #[cfg(feature = "bitget")]
         &crate::bitget::BitgetDemo,
+        #[cfg(feature = "hyperliquid")]
+        &crate::hyperliquid::Hyperliquid,
+        #[cfg(feature = "hyperliquid")]
+        &crate::hyperliquid::HyperliquidPerp,
+        #[cfg(feature = "hyperliquid")]
+        &crate::hyperliquid::HyperliquidPerpTestnet,
+        #[cfg(feature = "hyperliquid")]
+        &crate::hyperliquid::HyperliquidTestnet,
         #[cfg(feature = "alpaca")]
         &crate::alpaca::Alpaca,
         #[cfg(feature = "alpaca")]

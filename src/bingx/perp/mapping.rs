@@ -9,8 +9,8 @@ use crate::bingx::mapping::{compound_id, side_from, status, symbol_of};
 use crate::bingx::wire::{parse_decimal, parse_ms};
 use crate::model::position::{MarginMode, MarginSummary, Position, PositionSide};
 use crate::model::types::{
-    AccountId, ClientOrderId, Liquidity, LiveFill, LiveOrder, OrderId, OrderSize, OrderStatus,
-    OrderType, ProductId, ProductSpec, Restrictions,
+    AccountId, ActsOn, ClientOrderId, Liquidity, LiveFill, LiveOrder, OrderId, OrderSize,
+    OrderStatus, OrderType, ProductId, ProductSpec, Restrictions,
 };
 use crate::time::parse_rfc3339_ms;
 
@@ -115,6 +115,7 @@ pub fn spec_from(dto: &ContractDto, now_ms: i64) -> Option<ProductSpec> {
         quote: quote.to_owned(),
         display_name: dto.symbol.clone(),
         price_increment,
+        price_figures: None,
         base_increment: step(&dto.quantity_precision)?,
         quote_increment: price_increment,
         base_min: positive(&dto.trade_min_quantity)?,
@@ -139,6 +140,25 @@ fn swap_status(text: &str) -> OrderStatus {
         OrderStatus::Open
     } else {
         status(text)
+    }
+}
+
+/// The position an order is for. In hedge mode every order names its leg; in one-way mode it is
+/// `BOTH`, and `reduceOnly` says whether it may only make the position smaller.
+fn acts_on(dto: &SwapOrderDto) -> ActsOn {
+    let is = |text: &str, word: &str| text.eq_ignore_ascii_case(word);
+    let side = dto.position_side.as_str();
+    let (reduces, may_open) = (is(&dto.reduce_only, "true"), is(&dto.reduce_only, "false"));
+    if is(side, "LONG") {
+        ActsOn::Leg(PositionSide::Long)
+    } else if is(side, "SHORT") {
+        ActsOn::Leg(PositionSide::Short)
+    } else if is(side, "BOTH") && (reduces || may_open) {
+        ActsOn::Market {
+            reduce_only: reduces,
+        }
+    } else {
+        ActsOn::NotStated
     }
 }
 
@@ -194,6 +214,7 @@ pub fn order_from(dto: &SwapOrderDto) -> Option<LiveOrder> {
         created_ms: (created > 0).then_some(created),
         updated_ms: [updated, created].into_iter().find(|ms| *ms > 0),
         reason: None,
+        acts_on: acts_on(dto),
         stop_triggered: false,
     })
 }
@@ -251,5 +272,6 @@ pub fn fill_from(dto: &SwapFillDto) -> Option<LiveFill> {
             _ => None,
         },
         time_ms,
+        cause: Default::default(),
     })
 }

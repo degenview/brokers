@@ -250,6 +250,7 @@ impl CoinbaseConnection {
                 dto.display_name.clone()
             },
             price_increment,
+            price_figures: None,
             base_increment,
             quote_increment,
             base_min,
@@ -537,6 +538,7 @@ impl Connection for CoinbaseConnection {
             native_edit: true,
             atomic_replace: false,
             brackets: false,
+            margin: None,
         }
     }
 }
@@ -673,6 +675,7 @@ mod tests {
             quote: "USD".to_owned(),
             display_name: "BTC-USD".to_owned(),
             price_increment: Decimal::new(1, 2),
+            price_figures: None,
             base_increment: Decimal::new(1, 8),
             quote_increment: Decimal::new(1, 2),
             base_min: Decimal::new(1, 8),

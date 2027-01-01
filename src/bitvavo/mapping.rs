@@ -125,6 +125,7 @@ pub fn order_body(draft: &OrderDraft, client_id: &str) -> Result<Value> {
     body.insert("clientOrderId".into(), json!(client_id));
     body.insert("selfTradePrevention".into(), json!("cancelNewest"));
     match &draft.kind {
+        OrderKind::Trigger { .. } => return Err(OrderDraft::needs_a_position()),
         OrderKind::Market { size } => {
             body.insert("orderType".into(), json!("market"));
             match size {
@@ -406,6 +407,7 @@ pub fn order_from(dto: &OrderDto, market: Option<&str>) -> Option<LiveOrder> {
         updated_ms: value_ms(&dto.updated),
         reason,
         // A stop that is working or finished has triggered; one waiting has not.
+        acts_on: Default::default(),
         stop_triggered: stop_order
             && matches!(dto.status.as_str(), "new" | "partiallyFilled" | "filled"),
     })
@@ -454,6 +456,7 @@ pub fn fill_from(dto: &TradeDto, side: Side) -> Option<LiveFill> {
             }
         }),
         time_ms: value_ms(&dto.timestamp)?,
+        cause: Default::default(),
     })
 }
 
@@ -509,6 +512,7 @@ pub fn spec_from(dto: &MarketDto, now_ms: i64) -> Option<ProductSpec> {
             dto.quote.to_ascii_uppercase()
         ),
         price_increment: tick,
+        price_figures: None,
         base_increment,
         quote_increment,
         base_min: opt_decimal(&dto.min_order_in_base)
@@ -551,6 +555,8 @@ mod tests {
             product: ProductId::new("BTC-EUR"),
             side,
             kind,
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 

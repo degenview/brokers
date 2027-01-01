@@ -120,6 +120,7 @@ pub fn order_body(draft: &OrderDraft, client_id: Option<&str>) -> Result<Value> 
         .to_owned(),
     );
     match &draft.kind {
+        OrderKind::Trigger { .. } => return Err(OrderDraft::needs_a_position()),
         OrderKind::Market { size } => {
             set("orderType", "market".to_owned());
             match (draft.side, size) {
@@ -257,6 +258,7 @@ pub fn live_order(dto: &OrderDto) -> Option<LiveOrder> {
         created_ms: (created > 0).then_some(created),
         updated_ms: [updated, created].into_iter().find(|ms| *ms > 0),
         reason: reason(&dto.cancel_reason),
+        acts_on: Default::default(),
         stop_triggered: false,
     })
 }
@@ -300,6 +302,7 @@ pub fn fill_from(dto: &FillDto, base: Option<&str>, quote: Option<&str>) -> Opti
             _ => None,
         },
         time_ms: parse_ms(&dto.created_time),
+        cause: Default::default(),
     })
 }
 
@@ -339,6 +342,7 @@ pub fn spec_from(dto: &InstrumentDto, now_ms: i64) -> Option<(ProductSpec, Listi
         quote: quote.to_owned(),
         display_name: format!("{base}/{quote}"),
         price_increment,
+        price_figures: None,
         base_increment,
         quote_increment,
         base_min: not_negative(&dto.min_order_qty)?,
@@ -373,6 +377,8 @@ mod tests {
             product: ProductId::new("BTCUSDT"),
             side,
             kind,
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 

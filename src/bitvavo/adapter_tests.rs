@@ -46,6 +46,8 @@ fn limit(market: &str, side: Side, size: &str, price: &str) -> OrderDraft {
             tif: TimeInForce::GoodTilCancelled,
             post_only: false,
         },
+        approved: Default::default(),
+        reduce_only: false,
     }
 }
 
@@ -520,6 +522,8 @@ fn a_stop_limit_order_is_a_stop_loss_or_a_take_profit_by_its_side_and_direction(
             direction,
             tif: TimeInForce::GoodTilCancelled,
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     let sell_loss = place(
         connection.as_ref(),
@@ -560,6 +564,8 @@ fn a_market_order_in_money_is_sent_as_an_amount_to_spend_and_fills() {
         kind: OrderKind::Market {
             size: OrderSize::Quote(d("100")),
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     let id = place(connection.as_ref(), &draft, 1);
     let body = exchange.rest.with_state(|s| s.order_bodies[0].clone());
@@ -920,6 +926,8 @@ fn an_edit_that_answers_with_another_order_is_followed_and_a_stop_is_edited_by_i
                 direction: StopDirection::Down,
                 tif: TimeInForce::GoodTilCancelled,
             },
+            approved: Default::default(),
+            reduce_only: false,
         },
         2,
     );

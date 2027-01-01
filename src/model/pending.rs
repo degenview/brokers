@@ -30,7 +30,13 @@ pub struct PendingSubmission {
     pub account: AccountId,
     pub client_id: ClientOrderId,
     pub draft: OrderDraft,
+    /// When it was sent, on this computer's clock. For showing and for searching, not for deciding
+    /// that it was never placed: that clock can be set.
     pub created_ms: i64,
+    /// The time, on the venue's clock, after which the venue refuses it. `None` where orders have
+    /// no such limit, and in a record written before it was kept.
+    #[serde(default)]
+    pub expires_ms: Option<i64>,
 }
 
 impl PendingSubmission {
@@ -52,6 +58,18 @@ impl PendingSubmission {
                 None,
                 None,
                 post_only,
+            ),
+            OrderKind::Trigger {
+                base_size,
+                trigger_price,
+                role,
+            } => (
+                OrderSize::Base(base_size),
+                None,
+                None,
+                Some(trigger_price),
+                Some(role.direction(self.draft.side)),
+                false,
             ),
             OrderKind::StopLimit {
                 base_size,
@@ -88,6 +106,7 @@ impl PendingSubmission {
             created_ms: Some(self.created_ms),
             updated_ms: None,
             reason: None,
+            acts_on: Default::default(),
             stop_triggered: false,
         }
     }
@@ -371,8 +390,11 @@ mod tests {
                 kind: OrderKind::Market {
                     size: crate::model::types::OrderSize::Base(crate::model::test_support::d("1")),
                 },
+                approved: Default::default(),
+                reduce_only: false,
             },
             created_ms: 0,
+            expires_ms: None,
         }
     }
 

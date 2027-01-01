@@ -463,6 +463,7 @@ impl Connection for BinanceConnection {
             native_edit: false,
             atomic_replace: false,
             brackets: false,
+            margin: None,
         }
     }
 }

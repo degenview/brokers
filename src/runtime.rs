@@ -26,12 +26,12 @@ use crate::model::orders::{
     HistoryFilter, OrderChange, OrderFingerprint, OrderPreview, Page, PlacedOrder,
 };
 use crate::model::pending::{PendingJournal, PendingSubmission, new_client_order_id};
-use crate::model::position::{MarginSummary, Position};
+use crate::model::position::{LeverageChange, MarginSummary, MarketMargin, Position};
 use crate::model::quotes::QuoteBoard;
 use crate::model::reducer::{Book, Notice, NoticeKind, OrderView, Source};
 use crate::model::types::{
     AccountId, AccountRef, Balance, BrokerId, ClientOrderId, LiveFill, LiveOrder, OrderDraft,
-    OrderId, ProductId, ProductSpec, Quote,
+    OrderId, OrderStatus, ProductId, ProductSpec, Quote,
 };
 use crate::model::validate::validate_draft;
 use crate::secret::Credentials;
@@ -174,6 +174,10 @@ pub struct BrokerSnapshot {
     /// Which runtime this is: unique in the process, and never reused. A preview, a quote or a
     /// confirmation made against one generation says nothing about the next.
     pub generation: u64,
+    /// How often this runtime has become live: it rises when the connection is back after it was
+    /// lost, however short that was. Anything can have happened to the account in between, so what
+    /// the broker said of an order before says nothing after.
+    pub connected: u64,
     pub broker: BrokerId,
     pub status: Status,
     pub session: Option<Session>,
@@ -211,6 +215,7 @@ impl BrokerSnapshot {
         Self {
             revision: 0,
             generation: 0,
+            connected: 0,
             broker,
             status: Status::Connecting,
             session: None,
@@ -310,6 +315,18 @@ impl BrokerSnapshot {
     }
 }
 
+/// What looking an unconfirmed order up found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LookedUp {
+    /// The broker has it, in this state: it may rest, have filled, or be over already.
+    Found(OrderStatus),
+    /// The broker does not have it, and has had its time to list it: past the end of an order that
+    /// carries one, else two minutes of waiting. Its record is closed.
+    NotPlaced,
+    /// The broker does not list it, and it could still arrive. It stays unconfirmed.
+    NotListedYet,
+}
+
 /// A request in flight. Poll it from the interface's frame loop.
 pub struct Pending<T>(Receiver<Result<T>>);
 
@@ -354,6 +371,7 @@ type Reply<T> = Sender<Result<T>>;
 enum Command {
     Submit(OrderDraft, AccountId, Reply<PlacedOrder>),
     Retry(ClientOrderId, AccountId, Reply<PlacedOrder>),
+    LookUp(ClientOrderId, AccountId, Reply<LookedUp>),
     Preview(OrderDraft, AccountId, Reply<OrderPreview>),
     Cancel(Vec<OrderId>, Reply<Vec<CancelResult>>),
     PreviewEdit(OrderId, OrderChange, Reply<EditPreview>),
@@ -365,6 +383,8 @@ enum Command {
     ),
     History(HistoryFilter, Option<String>, Reply<Page<LiveOrder>>),
     Fills(FillFilter, Option<String>, Reply<Page<LiveFill>>),
+    MarketMargin(ProductId, Reply<MarketMargin>),
+    SetLeverage(ProductId, LeverageChange, AccountId, Reply<MarketMargin>),
     Quote(ProductId, Reply<Quote>),
     Product(ProductId, Reply<ProductSpec>),
     Refresh,
@@ -477,8 +497,18 @@ impl BrokerRuntime {
         self.ask(|reply| Command::Submit(draft, account, reply))
     }
 
-    /// Sends an unconfirmed submission again, under its original client id, after looking first.
-    /// Refused unless `account` is this runtime's account and the submission is its own.
+    /// Looks an unconfirmed submission up now. **Nothing is sent**, whatever the answer: an order that
+    /// never arrived was approved for the market and the position of another moment, and only the user
+    /// can say, of a new preview, that they still want it. Refused unless `account` is this runtime's
+    /// account and the submission is its own.
+    pub fn look_up(&self, client_id: ClientOrderId, account: AccountId) -> Pending<LookedUp> {
+        self.ask(|reply| Command::LookUp(client_id, account, reply))
+    }
+
+    /// **Sends** an unconfirmed submission again if it is not found, under its original client id. It
+    /// is as it was approved then, however long ago: ask the user first, and prefer
+    /// [`BrokerRuntime::look_up`] and a new order. Refused unless `account` is this runtime's account
+    /// and the submission is its own.
     pub fn retry(&self, client_id: ClientOrderId, account: AccountId) -> Pending<PlacedOrder> {
         self.ask(|reply| Command::Retry(client_id, account, reply))
     }
@@ -487,6 +517,25 @@ impl BrokerRuntime {
     /// trades in another.
     pub fn preview(&self, draft: OrderDraft, account: AccountId) -> Pending<OrderPreview> {
         self.ask(|reply| Command::Preview(draft, account, reply))
+    }
+
+    /// The leverage and margin mode in force in one market, and what it allows, read now.
+    pub fn market_margin(&self, product: ProductId) -> Pending<MarketMargin> {
+        self.ask(|reply| Command::MarketMargin(product, reply))
+    }
+
+    /// Changes a market's leverage or margin mode, **for `account`** and only from what the user
+    /// saw in force. It applies to the open position too, so it has its own confirmation and never
+    /// goes along with an order. The answer is what is in force afterwards, read from the broker. If
+    /// the broker's answer was lost, the setting itself says whether the change was made; when it was
+    /// not (yet), the answer is an `OutcomeUnknown` error. It is never sent twice.
+    pub fn set_leverage(
+        &self,
+        product: ProductId,
+        change: LeverageChange,
+        account: AccountId,
+    ) -> Pending<MarketMargin> {
+        self.ask(|reply| Command::SetLeverage(product, change, account, reply))
     }
 
     pub fn cancel(&self, orders: Vec<OrderId>) -> Pending<Vec<CancelResult>> {
@@ -689,17 +738,27 @@ struct Worker {
     holdings_error: Option<String>,
     stream_was_down: bool,
     synced_once: bool,
+    /// The time at the last look, to notice that the clock was set back.
+    clock_ms: i64,
     last_sync_ms: i64,
     last_reconcile_ms: i64,
+    /// Since when each unconfirmed order is waited for: its record's date, and the uptime then.
+    waiting: HashMap<String, (i64, i64)>,
     next_connect_ms: i64,
     connect_failures: u32,
     balances_due_ms: Option<i64>,
     fills_due_ms: Option<i64>,
     /// When positions were last asked for, answered or not.
     positions_tried_ms: i64,
+    /// When positions are to be read because something changed them.
+    holdings_due_ms: Option<i64>,
+    /// Until when the venue wants not to be asked for positions, by the uptime.
+    holdings_blocked_until: Option<i64>,
     dirty: bool,
 }
 
+/// A clock that went back by more than this was set, and not just corrected.
+const SET_BACK_MS: i64 = 1_000;
 const CATALOGUE_TTL_MS: i64 = 10 * 60 * 1000;
 /// How long after [`BrokerRuntime::want_positions`] positions still count as being on screen.
 const POSITIONS_WANTED_MS: i64 = 15_000;
@@ -749,11 +808,15 @@ impl Worker {
             synced_once: false,
             last_sync_ms: 0,
             last_reconcile_ms: now,
+            clock_ms: now,
+            waiting: HashMap::new(),
             next_connect_ms: 0,
             connect_failures: 0,
             balances_due_ms: None,
             fills_due_ms: None,
             positions_tried_ms: 0,
+            holdings_due_ms: None,
+            holdings_blocked_until: None,
             dirty: true,
         }
     }
@@ -793,7 +856,20 @@ impl Worker {
         self.snapshot.revision = revision;
         self.snapshot.orders = self.book.views();
         self.snapshot.fills = self.book.fills().to_vec();
-        self.snapshot.pending = self.pending.values().cloned().collect();
+        // An order whose answer was lost may be listed before it is looked up. It is live then, and
+        // showing it as unconfirmed beside that would look like two orders.
+        let orders = &self.snapshot.orders;
+        let is_listed = |id: &ClientOrderId| {
+            orders
+                .iter()
+                .any(|view| view.order.client_id.as_ref() == Some(id))
+        };
+        self.snapshot.pending = self
+            .pending
+            .values()
+            .filter(|pending| !is_listed(&pending.client_id))
+            .cloned()
+            .collect();
         let snapshot = Arc::new(self.snapshot.clone());
         *self.shared.snapshot.write().expect("snapshot lock") = snapshot;
         self.config.waker.wake();
@@ -801,6 +877,9 @@ impl Worker {
 
     fn set_status(&mut self, status: Status) {
         if self.snapshot.status != status {
+            if status == Status::Live {
+                self.snapshot.connected += 1;
+            }
             self.snapshot.status = status;
             self.dirty = true;
         }
@@ -832,8 +911,34 @@ impl Worker {
         }
     }
 
+    /// Everything here waits for a time on the computer's clock. When that is set back, what was
+    /// due soon would wait for as long as it was set back, an unconfirmed order's lookup included:
+    /// it is all due now instead.
+    fn check_clock(&mut self, now: i64) {
+        let went_back = self.clock_ms.saturating_sub(now) > SET_BACK_MS;
+        self.clock_ms = now;
+        if !went_back {
+            return;
+        }
+        self.last_sync_ms = 0;
+        self.last_reconcile_ms = 0;
+        self.positions_tried_ms = 0;
+        self.next_connect_ms = now;
+        for due in [
+            &mut self.holdings_due_ms,
+            &mut self.balances_due_ms,
+            &mut self.fills_due_ms,
+        ] {
+            *due = due.map(|_| now);
+        }
+        for refetch in &mut self.refetch {
+            refetch.due_ms = now;
+        }
+    }
+
     fn housekeeping(&mut self) {
         let now = self.now();
+        self.check_clock(now);
         if self.connection.is_none() {
             if matches!(self.snapshot.status, Status::Failed(_)) || now < self.next_connect_ms {
                 return;
@@ -858,6 +963,12 @@ impl Worker {
 
         self.process_refetches(now);
         self.poll_positions(now);
+        if self.holdings_due_ms.is_some_and(|due| now >= due) && self.may_ask_for_holdings() {
+            self.holdings_due_ms = None;
+            if let Some(connection) = self.connection.clone() {
+                self.read_holdings(connection.as_ref(), now);
+            }
+        }
         if self.balances_due_ms.is_some_and(|due| now >= due) {
             self.balances_due_ms = None;
             self.refresh_balances();
@@ -998,9 +1109,7 @@ impl Worker {
         }
         let (notices, missing) = self.book.apply_open_listing(open);
         self.deliver(notices);
-        for fill in fills.into_iter().rev() {
-            self.book.apply_fill(fill);
-        }
+        self.apply_fills(fills);
         // Orders we thought open that the listing lacks: ask how they ended.
         for id in missing {
             self.fetch_order(&id);
@@ -1014,7 +1123,11 @@ impl Worker {
         }
         // Read on their own: a position that cannot be read must not hold back orders and fills.
         if self.broker.descriptor().positions {
-            self.read_holdings(connection.as_ref(), now);
+            if self.may_ask_for_holdings() {
+                self.read_holdings(connection.as_ref(), now);
+            } else {
+                self.holdings_changed(now);
+            }
         }
         if !self.stream_was_down {
             self.set_status(Status::Live);
@@ -1089,6 +1202,19 @@ impl Worker {
         self.dirty = true;
     }
 
+    /// Has positions read at `due`, where there are any.
+    fn holdings_changed(&mut self, due: i64) {
+        if self.broker.descriptor().positions {
+            self.holdings_due_ms.get_or_insert(due);
+        }
+    }
+
+    /// Whether the venue has not asked to be left alone, or that time is over.
+    fn may_ask_for_holdings(&self) -> bool {
+        let uptime = self.config.env.clock.uptime_ms();
+        self.holdings_blocked_until.is_none_or(|end| uptime >= end)
+    }
+
     /// Reads positions and margin again while they are on screen.
     fn poll_positions(&mut self, now: i64) {
         if !self.broker.descriptor().positions || !matches!(self.snapshot.status, Status::Live) {
@@ -1099,6 +1225,7 @@ impl Worker {
         if wanted == 0
             || now.saturating_sub(wanted) > POSITIONS_WANTED_MS
             || now.saturating_sub(self.positions_tried_ms) < every
+            || !self.may_ask_for_holdings()
         {
             return;
         }
@@ -1112,6 +1239,7 @@ impl Worker {
     /// is.
     fn read_holdings(&mut self, connection: &dyn Connection, now: i64) {
         self.positions_tried_ms = now;
+        self.holdings_blocked_until = None;
         match connection
             .positions()
             .and_then(|positions| Ok((positions, connection.margin()?)))
@@ -1122,7 +1250,8 @@ impl Worker {
                 // a short block becomes a longer one.
                 if let ErrorKind::RateLimited { retry_after_ms } = error.kind {
                     let wait = i64::try_from(retry_after_ms.unwrap_or(5_000)).unwrap_or(5_000);
-                    self.positions_tried_ms = now.saturating_add(wait);
+                    let uptime = self.config.env.clock.uptime_ms();
+                    self.holdings_blocked_until = Some(uptime.saturating_add(wait));
                 }
                 self.note_error(&error);
                 self.holdings_error = self.snapshot.last_error.clone();
@@ -1141,14 +1270,24 @@ impl Worker {
             },
             None,
         ) {
-            Ok(page) => {
-                for fill in page.items.into_iter().rev() {
-                    if self.book.apply_fill(fill) {
-                        self.dirty = true;
-                    }
-                }
-            }
+            Ok(page) => self.apply_fills(page.items),
             Err(error) => self.note_error(&error),
+        }
+    }
+
+    /// Takes a list of trades, newest first, and tells of the ones the exchange made by itself. The
+    /// first list describes the past, so nothing in it is news.
+    fn apply_fills(&mut self, fills: Vec<LiveFill>) {
+        let mut news = Vec::new();
+        for fill in fills.into_iter().rev() {
+            if self.book.apply_fill(fill.clone()) {
+                self.dirty = true;
+                news.push(fill);
+            }
+        }
+        let notices = self.book.note_forced(&news);
+        if self.synced_once {
+            self.deliver(notices);
         }
     }
 
@@ -1299,6 +1438,8 @@ impl Worker {
     fn load_pending(&mut self) {
         if let Some(entries) = self.own_records() {
             for entry in entries {
+                // From here on it is waited for, not only from the first lookup.
+                self.waited(&entry);
                 self.pending
                     .entry(entry.client_id.0.clone())
                     .or_insert_with(|| unknown_view(entry));
@@ -1307,10 +1448,24 @@ impl Worker {
         }
     }
 
+    /// How long this program has known of a record since the order was last sent. It starts again
+    /// for a record of a new attempt, and after a restart.
+    fn waited(&mut self, entry: &PendingSubmission) -> Duration {
+        let now = self.config.env.clock.uptime_ms();
+        let known = self
+            .waiting
+            .entry(entry.client_id.0.clone())
+            .or_insert((entry.created_ms, now));
+        if known.0 != entry.created_ms {
+            *known = (entry.created_ms, now);
+        }
+        Duration::from_millis(u64::try_from(now - known.1).unwrap_or_default())
+    }
+
     fn reconcile_pending(&mut self) {
-        let Some(connection) = self.connection.clone() else {
+        if self.connection.is_none() {
             return;
-        };
+        }
         let Some(entries) = self.own_records() else {
             return;
         };
@@ -1323,44 +1478,77 @@ impl Worker {
                 self.dirty = true;
             }
         }
-        let now = self.config.env.clock.now_ms();
+        self.waiting
+            .retain(|id, _| entries.iter().any(|entry| &entry.client_id.0 == id));
         for entry in entries {
-            match submit::reconcile(
-                connection.as_ref(),
-                self.config.journal.as_ref(),
-                &entry,
-                now,
-            ) {
-                Ok(submit::Reconciled::Placed(order)) => {
-                    self.pending.remove(&entry.client_id.0);
-                    self.apply_order(*order, Source::Refetch);
-                    self.fills_due_ms = Some(now);
-                    self.balances_due_ms = Some(now);
-                    self.dirty = true;
-                }
-                // The order is live and shown; only the record could not be closed, and it is
-                // looked at again on the next round.
-                Ok(submit::Reconciled::PlacedUnsettled(order, error)) => {
-                    self.pending.remove(&entry.client_id.0);
-                    self.apply_order(*order, Source::Refetch);
-                    self.fills_due_ms = Some(now);
-                    self.balances_due_ms = Some(now);
-                    self.note_error(&unsettled_record(&error));
-                }
-                // The row leaves the screen, so the user is told why: once, as the journal has let
-                // go of the entry and no later round sees it.
-                Ok(submit::Reconciled::NotPlaced) => {
-                    self.pending.remove(&entry.client_id.0);
-                    self.deliver(vec![Notice {
-                        kind: NoticeKind::NotPlaced,
-                        order: entry.never_placed(),
-                    }]);
-                    self.dirty = true;
-                }
-                Ok(submit::Reconciled::NotListedYet) => {}
-                Err(error) => self.note_error(&error),
+            if let Err(error) = self.settle(&entry) {
+                self.note_error(&error);
             }
         }
+    }
+
+    /// Looks one submission up and settles it if the answer is final. Sends nothing.
+    fn settle(&mut self, entry: &PendingSubmission) -> Result<LookedUp> {
+        let connection = self.connection.clone().ok_or_else(Self::not_connected)?;
+        let waited = self.waited(entry);
+        let found = submit::reconcile(
+            connection.as_ref(),
+            self.config.journal.as_ref(),
+            entry,
+            waited,
+        )?;
+        let now = self.now();
+        let (order, unsettled) = match found {
+            submit::Reconciled::Placed(order) => (order, None),
+            // The order is live and shown; only the record could not be closed, and it is looked at
+            // again on the next round.
+            submit::Reconciled::PlacedUnsettled(order, error) => (order, Some(error)),
+            // The row leaves the screen, so the user is told why: once, as the journal has let go of
+            // the entry and no later round sees it.
+            submit::Reconciled::NotPlaced => {
+                self.pending.remove(&entry.client_id.0);
+                self.deliver(vec![Notice {
+                    kind: NoticeKind::NotPlaced,
+                    order: entry.never_placed(),
+                }]);
+                self.dirty = true;
+                return Ok(LookedUp::NotPlaced);
+            }
+            submit::Reconciled::NotListedYet => return Ok(LookedUp::NotListedYet),
+        };
+        let status = order.status;
+        self.pending.remove(&entry.client_id.0);
+        self.apply_order(*order, Source::Refetch);
+        self.fills_due_ms = Some(now);
+        self.balances_due_ms = Some(now);
+        self.dirty = true;
+        if let Some(error) = &unsettled {
+            self.note_error(&unsettled_record(error));
+        }
+        Ok(LookedUp::Found(status))
+    }
+
+    fn look_up_now(&mut self, client_id: &ClientOrderId) -> Result<LookedUp> {
+        let entry = self.unresolved(client_id)?;
+        self.settle(&entry)
+    }
+
+    /// The record of a submission that is not settled yet.
+    fn unresolved(&mut self, client_id: &ClientOrderId) -> Result<PendingSubmission> {
+        let id = self.broker.descriptor().id;
+        self.config
+            .journal
+            .unresolved(id)
+            .map_err(|error| {
+                let error = journal_unreadable(&error);
+                self.set_journal_error(Some(error.clone()));
+                journal_blocks_orders(&error)
+            })?
+            .into_iter()
+            .find(|entry| &entry.client_id == client_id)
+            .ok_or_else(|| {
+                BrokerError::new(ErrorKind::NotFound, "That order is no longer waiting.")
+            })
     }
 
     fn set_journal_error(&mut self, error: Option<BrokerError>) {
@@ -1421,6 +1609,7 @@ impl Worker {
                     // Fills and balances change with these; the stream carries neither.
                     self.fills_due_ms.get_or_insert(now + 300);
                     self.balances_due_ms.get_or_insert(now + 300);
+                    self.holdings_changed(now + 300);
                 }
             }
             StreamEvent::Gap => {
@@ -1465,10 +1654,14 @@ impl Worker {
                 Command::Submit(_, _, reply) | Command::Retry(_, _, reply) => {
                     return self.answer(&reply, Err(read_only()));
                 }
+                Command::LookUp(_, _, reply) => return self.answer(&reply, Err(read_only())),
                 Command::Preview(_, _, reply) => return self.answer(&reply, Err(read_only())),
                 Command::Cancel(_, reply) => return self.answer(&reply, Err(read_only())),
                 Command::PreviewEdit(_, _, reply) => return self.answer(&reply, Err(read_only())),
                 Command::Amend(_, _, _, reply) => return self.answer(&reply, Err(read_only())),
+                Command::SetLeverage(_, _, _, reply) => {
+                    return self.answer(&reply, Err(read_only()));
+                }
                 other => return self.run_command(other),
             }
         }
@@ -1481,6 +1674,12 @@ impl Worker {
                 let result = self
                     .expect_account(&account)
                     .and_then(|()| self.submit(draft));
+                self.answer(&reply, result);
+            }
+            Command::LookUp(client_id, account, reply) => {
+                let result = self
+                    .expect_account(&account)
+                    .and_then(|()| self.look_up_now(&client_id));
                 self.answer(&reply, result);
             }
             Command::Retry(client_id, account, reply) => {
@@ -1528,6 +1727,16 @@ impl Worker {
             }
             Command::Fills(filter, cursor, reply) => {
                 let result = self.with_connection(|c| c.fills(&filter, cursor.as_deref()));
+                self.answer(&reply, result);
+            }
+            Command::MarketMargin(product, reply) => {
+                let result = self.with_connection(|c| c.market_margin(&product));
+                self.answer(&reply, result);
+            }
+            Command::SetLeverage(product, change, account, reply) => {
+                let result = self
+                    .expect_account(&account)
+                    .and_then(|()| self.set_leverage(&product, &change));
                 self.answer(&reply, result);
             }
             Command::Quote(product, reply) => {
@@ -1619,8 +1828,9 @@ impl Worker {
             self.config.journal.as_ref(),
             &draft,
             &client_id,
-            now,
+            self.config.env.clock.as_ref(),
         );
+
         let result = match result {
             Ok(submitted) => {
                 let placed = submitted.placed;
@@ -1632,6 +1842,7 @@ impl Worker {
                 }
                 self.fills_due_ms = Some(now + 500);
                 self.balances_due_ms = Some(now + 500);
+                self.holdings_changed(now + 500);
                 if let Some(error) = &submitted.unsettled {
                     // Live, and the user is told so; the record is closed on a later round.
                     self.note_error(&unsettled_record(error));
@@ -1655,32 +1866,60 @@ impl Worker {
         result
     }
 
+    fn set_leverage(
+        &mut self,
+        product: &ProductId,
+        change: &LeverageChange,
+    ) -> Result<MarketMargin> {
+        if !self.snapshot.is_live() {
+            return Err(Self::not_connected());
+        }
+        let before = self.with_connection(|c| c.market_margin(product))?;
+        if let Some(problem) = before.problem_with(change) {
+            return Err(BrokerError::invalid(format!("{problem} Nothing was sent.")));
+        }
+        let sent = self.with_connection(|c| c.set_leverage(product, &change.to));
+        let lost = match sent {
+            Ok(()) => None,
+            Err(error) if error.kind == ErrorKind::OutcomeUnknown => Some(error),
+            Err(error) => return Err(error),
+        };
+        // The position's margin and liquidation price follow it.
+        self.holdings_due_ms = Some(self.now());
+        let after = self.with_connection(|c| c.market_margin(product));
+        match (after, lost) {
+            (Ok(now), None) => Ok(now),
+            // It was made; only reading it back failed.
+            (Err(_), None) => Ok(MarketMargin {
+                terms: change.to,
+                ..before
+            }),
+            (Ok(now), Some(_)) if now.terms == change.to => Ok(now),
+            (Err(_), Some(error)) => Err(BrokerError {
+                user_text: "The answer to the change of leverage was lost, and the leverage could not be read afterwards: it may or may not have changed. It was not sent again. Look at it before you order here.".to_owned(),
+                ..error
+            }),
+            (_, Some(error)) => Err(BrokerError {
+                user_text: "The answer to the change of leverage was lost, and it is not in force (yet). It was not sent again. Look at the leverage again in a minute, before you order here.".to_owned(),
+                ..error
+            }),
+        }
+    }
+
     fn retry(&mut self, client_id: &ClientOrderId) -> Result<PlacedOrder> {
-        let id = self.broker.descriptor().id;
-        let entry: PendingSubmission = self
-            .config
-            .journal
-            .unresolved(id)
-            .map_err(|error| {
-                let error = journal_unreadable(&error);
-                self.set_journal_error(Some(error.clone()));
-                journal_blocks_orders(&error)
-            })?
-            .into_iter()
-            .find(|entry| &entry.client_id == client_id)
-            .ok_or_else(|| {
-                BrokerError::new(ErrorKind::NotFound, "That order is no longer waiting.")
-            })?;
+        let entry = self.unresolved(client_id)?;
         let rules = self.broker.descriptor().client_id;
-        let now = self.now();
+        let waited = self.waited(&entry);
         let connection = self.connection.clone().ok_or_else(Self::not_connected)?;
         let result = submit::retry(
             connection.as_ref(),
             self.config.journal.as_ref(),
             &rules,
             &entry,
-            now,
+            waited,
+            self.config.env.clock.as_ref(),
         );
+
         let result = match result {
             Ok(submitted) => {
                 let placed = submitted.placed;
@@ -1834,6 +2073,7 @@ mod tests {
             created_ms: Some(0),
             updated_ms: None,
             reason: None,
+            acts_on: Default::default(),
             stop_triggered: false,
         }
     }
@@ -1845,6 +2085,7 @@ mod tests {
             quote: "USD".to_owned(),
             display_name: "BTC-USD".to_owned(),
             price_increment: d("0.01"),
+            price_figures: None,
             base_increment: d("0.001"),
             quote_increment: d("0.01"),
             base_min: d("0.01"),
@@ -1920,6 +2161,7 @@ mod order_block_tests {
             quote: "USD".to_owned(),
             display_name: "BTC-USD".to_owned(),
             price_increment: d("0.01"),
+            price_figures: None,
             base_increment: d("0.0001"),
             quote_increment: d("0.01"),
             base_min: d("0.0001"),

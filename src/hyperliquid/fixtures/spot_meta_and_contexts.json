@@ -1,0 +1,163 @@
+[
+ {
+  "universe": [
+   {
+    "tokens": [
+     1,
+     0
+    ],
+    "name": "PURR/USDC",
+    "index": 0,
+    "isCanonical": true
+   },
+   {
+    "tokens": [
+     150,
+     0
+    ],
+    "name": "@107",
+    "index": 107,
+    "isCanonical": false
+   },
+   {
+    "tokens": [
+     197,
+     0
+    ],
+    "name": "@142",
+    "index": 142,
+    "isCanonical": false
+   },
+   {
+    "tokens": [
+     374,
+     0
+    ],
+    "name": "@256",
+    "index": 256,
+    "isCanonical": false
+   }
+  ],
+  "tokens": [
+   {
+    "name": "USDC",
+    "szDecimals": 8,
+    "weiDecimals": 8,
+    "index": 0,
+    "tokenId": "0x6d1e7cde53ba9467b783cb7c530ce054",
+    "isCanonical": true,
+    "evmContract": {
+     "address": "0x6b9e773128f453f5c2c60935ee2de2cbc5390a24",
+     "evm_extra_wei_decimals": -2
+    },
+    "fullName": null,
+    "deployerTradingFeeShare": "0.0"
+   },
+   {
+    "name": "PURR",
+    "szDecimals": 0,
+    "weiDecimals": 5,
+    "index": 1,
+    "tokenId": "0xc1fb593aeffbeb02f85e0308e9956a90",
+    "isCanonical": true,
+    "evmContract": {
+     "address": "0x9b498c3c8a0b8cd8ba1d9851d40d186f1872b44e",
+     "evm_extra_wei_decimals": 13
+    },
+    "fullName": null,
+    "deployerTradingFeeShare": "0.0"
+   },
+   {
+    "name": "HYPE",
+    "szDecimals": 2,
+    "weiDecimals": 8,
+    "index": 150,
+    "tokenId": "0x0d01dc56dcaaca66ad901c959b4011ec",
+    "isCanonical": false,
+    "evmContract": null,
+    "fullName": "Hyperliquid",
+    "deployerTradingFeeShare": "0.0"
+   },
+   {
+    "name": "UBTC",
+    "szDecimals": 5,
+    "weiDecimals": 10,
+    "index": 197,
+    "tokenId": "0x8f254b963e8468305d409b33aa137c67",
+    "isCanonical": false,
+    "evmContract": {
+     "address": "0x9fdbda0a5e284c32744d2f17ee5c74b284993463",
+     "evm_extra_wei_decimals": -2
+    },
+    "fullName": "Unit Bitcoin",
+    "deployerTradingFeeShare": "1.0"
+   },
+   {
+    "name": "SEDA",
+    "szDecimals": 2,
+    "weiDecimals": 8,
+    "index": 374,
+    "tokenId": "0x83a0bf54708a0236a49f7301677ffdc2",
+    "isCanonical": false,
+    "evmContract": {
+     "address": "0x4f96b683714377c38123631f2d17cdf18b3f46a7",
+     "evm_extra_wei_decimals": 10
+    },
+    "fullName": "SEDA",
+    "deployerTradingFeeShare": "1.0"
+   }
+  ]
+ },
+ [
+  {
+   "prevDayPx": "0.075457",
+   "dayNtlVlm": "1172733.779905",
+   "markPx": "0.070531",
+   "midPx": "0.070498",
+   "circulatingSupply": "594454299.5622999668",
+   "coin": "PURR/USDC",
+   "totalSupply": "594454310.868819952",
+   "dayBaseVlm": "15927899.0"
+  },
+  {
+   "prevDayPx": "68.255",
+   "dayNtlVlm": "60807413.0814799741",
+   "markPx": "63.592",
+   "midPx": "63.5915",
+   "circulatingSupply": "300374591.6655181646",
+   "coin": "@107",
+   "totalSupply": "998497236.7718900442",
+   "dayBaseVlm": "919584.5999999999"
+  },
+  {
+   "prevDayPx": "48549.0",
+   "dayNtlVlm": "22900054.8956299946",
+   "markPx": "47749.0",
+   "midPx": "47748.5",
+   "circulatingSupply": "20999999.9965171665",
+   "coin": "@142",
+   "totalSupply": "20999999.9965171888",
+   "dayBaseVlm": "472.38123"
+  },
+  {
+   "prevDayPx": "0.011095",
+   "dayNtlVlm": "872952.5708724604",
+   "markPx": "0.010926",
+   "midPx": "0.010933",
+   "circulatingSupply": "184467440734.8883666992",
+   "coin": "@256",
+   "totalSupply": "184467440735.340057373",
+   "dayBaseVlm": "78143173.5999999791"
+  },
+  {
+   "prevDayPx": "0.026",
+   "dayNtlVlm": "0.104",
+   "markPx": "0.02054",
+   "midPx": "0.0106",
+   "circulatingSupply": "4.0",
+   "coin": "#919040",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "4.0"
+  }
+ ]
+]

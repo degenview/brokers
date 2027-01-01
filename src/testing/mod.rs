@@ -4,6 +4,7 @@
 
 pub mod conformance;
 pub(crate) mod loopback;
+pub mod margin_conformance;
 pub mod mock;
 pub mod network;
 
@@ -16,6 +17,7 @@ use crate::adapter::{Clock, SystemClock};
 #[derive(Default)]
 pub struct ManualClock {
     offset_ms: AtomicI64,
+    set_ahead_ms: AtomicI64,
 }
 
 impl ManualClock {
@@ -25,14 +27,34 @@ impl ManualClock {
         Self::default()
     }
 
-    /// Jumps forward `ms` at once.
+    /// Lets `ms` pass at once.
     pub fn advance(&self, ms: i64) {
         self.offset_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Sets the computer's clock `ms` ahead of where it is (back, when negative). No time passes.
+    pub fn set_ahead(&self, ms: i64) {
+        self.set_ahead_ms.fetch_add(ms, Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
     fn now_ms(&self) -> i64 {
-        SystemClock.now_ms() + self.offset_ms.load(Ordering::SeqCst)
+        SystemClock.now_ms()
+            + self.offset_ms.load(Ordering::SeqCst)
+            + self.set_ahead_ms.load(Ordering::SeqCst)
+    }
+
+    fn uptime_ms(&self) -> i64 {
+        SystemClock.uptime_ms() + self.offset_ms.load(Ordering::SeqCst)
+    }
+}
+
+/// A clock that always shows the same time.
+pub struct FixedClock(pub i64);
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> i64 {
+        self.0
     }
 }

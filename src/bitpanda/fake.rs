@@ -432,6 +432,8 @@ impl crate::testing::conformance::Exchange for BitpandaExchange {
                 tif: TimeInForce::GoodTilCancelled,
                 post_only: false,
             },
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 

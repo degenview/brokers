@@ -1,0 +1,22 @@
+{
+ "order": {
+  "coin": "@1193",
+  "side": "B",
+  "limitPx": "391.52",
+  "sz": "0.15747",
+  "oid": 1,
+  "timestamp": 1798500000000,
+  "triggerCondition": "N/A",
+  "isTrigger": false,
+  "triggerPx": "0.0",
+  "children": [],
+  "isPositionTpsl": false,
+  "reduceOnly": false,
+  "orderType": "Limit",
+  "origSz": "0.18813",
+  "tif": "Ioc",
+  "cloid": null
+ },
+ "status": "filled",
+ "statusTimestamp": 1798500000000
+}

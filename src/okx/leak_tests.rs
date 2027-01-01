@@ -97,6 +97,8 @@ fn draft() -> OrderDraft {
             tif: TimeInForce::GoodTilCancelled,
             post_only: false,
         },
+        approved: Default::default(),
+        reduce_only: false,
     }
 }
 
@@ -324,6 +326,7 @@ fn an_amend_that_fails_carries_no_credential_either() {
         created_ms: None,
         updated_ms: None,
         reason: None,
+        acts_on: Default::default(),
         stop_triggered: false,
     };
     let change = crate::model::orders::OrderChange {

@@ -86,6 +86,7 @@ pub fn order_body(draft: &OrderDraft, client_id: Option<&str>, unified: bool) ->
     body.insert("isLeverage".into(), json!(0));
     body.insert("orderFilter".into(), json!("Order"));
     match &draft.kind {
+        OrderKind::Trigger { .. } => return Err(OrderDraft::needs_a_position()),
         OrderKind::Market { size } => {
             if !unified {
                 return Err(BrokerError::unsupported(
@@ -263,6 +264,7 @@ pub fn live_order(dto: &OrderDto) -> Option<LiveOrder> {
             .then_some(dto.reject_reason.as_str())
             .filter(|reason| is_reason(reason))
             .map(humanise),
+        acts_on: Default::default(),
         stop_triggered: false,
     })
 }
@@ -315,6 +317,7 @@ pub fn fill_from(dto: &ExecutionDto, base: Option<&str>, quote: Option<&str>) ->
             Liquidity::Taker
         }),
         time_ms: parse_ms(&dto.exec_time),
+        cause: Default::default(),
     })
 }
 
@@ -348,6 +351,7 @@ pub fn spec_from(dto: &InstrumentDto, now_ms: i64) -> Option<(ProductSpec, Listi
         quote: dto.quote_coin.clone(),
         display_name: format!("{}/{}", dto.base_coin, dto.quote_coin),
         price_increment,
+        price_figures: None,
         base_increment,
         quote_increment,
         base_min,
@@ -382,6 +386,8 @@ mod tests {
             product: ProductId::new("BTCUSDT"),
             side,
             kind,
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 

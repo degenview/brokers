@@ -8,6 +8,8 @@ use std::fmt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use super::position::{MarginTerms, PositionSide};
+use crate::error::BrokerError;
 use crate::registry;
 
 /// Which broker. Interned: the only values are the ones a [`crate::Broker`] in the registry
@@ -175,12 +177,13 @@ pub enum OrderType {
     /// A limit order that rests until the stop price trades. Spot venues rarely have a plain
     /// stop-market, so "stop" always means this.
     StopLimit,
-    /// A market order sent when the stop price trades: a stop loss on a derivatives venue. Shown,
-    /// not placed.
+    /// A market order sent when the stop price trades: a stop loss on a derivatives venue. Placed
+    /// only on a position ([`OrderKind::Trigger`]).
     StopMarket,
     /// A limit order sent when the price reaches the target. Shown, not placed.
     TakeProfit,
-    /// A market order sent when the price reaches the target. Shown, not placed.
+    /// A market order sent when the price reaches the target. Placed only on a position
+    /// ([`OrderKind::Trigger`]).
     TakeProfitMarket,
     /// A kind this crate can show and cancel but not create or edit (a bracket or TWAP placed in
     /// the broker's own app, say).
@@ -217,6 +220,49 @@ pub struct OrderDraft {
     pub product: ProductId,
     pub side: Side,
     pub kind: OrderKind,
+    /// The order may only make a position smaller. The exchange enforces it when the order trades,
+    /// so such an order never opens a position, whatever happened in between.
+    #[serde(default)]
+    pub reduce_only: bool,
+    /// What the preview said and the user agreed to. Empty in an order nobody previewed, and in a
+    /// record written before there was such a thing.
+    #[serde(default)]
+    pub approved: Approved,
+}
+
+/// What a user was told about an order and agreed to. The order is sent only within it: if the
+/// market has moved so that it would do something else, nothing is sent and the user is asked again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Approved {
+    /// The worst price a market order may trade at ([`OrderPreview::worst_price`]).
+    ///
+    /// [`OrderPreview::worst_price`]: crate::model::orders::OrderPreview::worst_price
+    pub worst_price: Option<Decimal>,
+    /// What the order does to the position in its market
+    /// ([`OrderPreview::position`](crate::model::orders::OrderPreview::position)).
+    #[serde(default)]
+    pub effect: Option<PositionEffect>,
+    /// The size of the position there was. An order that closes it and opens one the other way opens
+    /// more when this has become smaller, which takes more margin than was shown.
+    #[serde(default)]
+    pub held: Option<Decimal>,
+    /// The leverage and margin mode the market had then. An order that opens or increases a
+    /// position is sent only if they are still in force, and not at all without them.
+    #[serde(default)]
+    pub margin: Option<MarginTerms>,
+}
+
+/// What an order does to the position in its market.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum PositionEffect {
+    /// There is no position; the order makes one.
+    Opens,
+    Increases,
+    Reduces,
+    /// The order is as large as the opposite position.
+    Closes,
+    /// The order is larger than the opposite position: it closes it and opens one the other way.
+    Flips,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -236,21 +282,81 @@ pub enum OrderKind {
         direction: StopDirection,
         tif: TimeInForce,
     },
+    /// A market order that waits for the price and then makes a position smaller: its stop loss or
+    /// its take profit. Only ever reduce only.
+    Trigger {
+        base_size: Decimal,
+        trigger_price: Decimal,
+        role: TriggerRole,
+    },
+}
+
+/// Which of a position's two protections a trigger is.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum TriggerRole {
+    StopLoss,
+    TakeProfit,
+}
+
+impl TriggerRole {
+    /// Which way the price must move to set off a trigger that closes with an order of `side`.
+    pub fn direction(self, side: Side) -> StopDirection {
+        match (self, side) {
+            // A sell closes a long: its loss is below, its profit above. A buy the other way.
+            (Self::StopLoss, Side::Sell) | (Self::TakeProfit, Side::Buy) => StopDirection::Down,
+            (Self::StopLoss, Side::Buy) | (Self::TakeProfit, Side::Sell) => StopDirection::Up,
+        }
+    }
 }
 
 impl OrderDraft {
+    /// The position the order is about where a market can hold a long and a short at once (hedge
+    /// mode): the side and whether it may only reduce name it. In one-way mode there is only one.
+    pub fn leg(&self) -> PositionSide {
+        match (self.side, self.reduce_only) {
+            (Side::Buy, false) | (Side::Sell, true) => PositionSide::Long,
+            (Side::Sell, false) | (Side::Buy, true) => PositionSide::Short,
+        }
+    }
+
+    /// The refusal of an adapter whose markets have no positions, for an order that protects one.
+    pub fn needs_a_position() -> BrokerError {
+        BrokerError::unsupported(
+            "There are no positions in this market, so there is none to protect.",
+        )
+    }
+
+    /// Whether the order trades at once or not at all, and never waits.
+    pub fn trades_at_once(&self) -> bool {
+        match self.kind {
+            OrderKind::Market { .. } => true,
+            OrderKind::Limit { tif, .. } => {
+                matches!(
+                    tif,
+                    TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill
+                )
+            }
+            OrderKind::StopLimit { .. } | OrderKind::Trigger { .. } => false,
+        }
+    }
+
     pub fn order_type(&self) -> OrderType {
         match self.kind {
             OrderKind::Market { .. } => OrderType::Market,
             OrderKind::Limit { .. } => OrderType::Limit,
             OrderKind::StopLimit { .. } => OrderType::StopLimit,
+            OrderKind::Trigger { role, .. } => match role {
+                TriggerRole::StopLoss => OrderType::StopMarket,
+                TriggerRole::TakeProfit => OrderType::TakeProfitMarket,
+            },
         }
     }
 
-    /// The price that decides notional for a limit-style order; `None` for a market order.
+    /// The price that decides notional for a limit-style order; `None` for a market order, one that
+    /// waits for its trigger included.
     pub fn working_price(&self) -> Option<Decimal> {
         match self.kind {
-            OrderKind::Market { .. } => None,
+            OrderKind::Market { .. } | OrderKind::Trigger { .. } => None,
             OrderKind::Limit { price, .. } => Some(price),
             OrderKind::StopLimit { limit_price, .. } => Some(limit_price),
         }
@@ -265,6 +371,9 @@ impl OrderDraft {
                 base_size: size, ..
             }
             | OrderKind::StopLimit {
+                base_size: size, ..
+            }
+            | OrderKind::Trigger {
                 base_size: size, ..
             } => Some(size),
             OrderKind::Market {
@@ -350,6 +459,25 @@ pub struct LiveOrder {
     pub reason: Option<String>,
     /// Whether the stop of a stop-limit has triggered.
     pub stop_triggered: bool,
+    /// What the venue says about the position it is for. Ask [`LiveOrder::closes`].
+    #[serde(default)]
+    pub acts_on: ActsOn,
+}
+
+/// What an order says about the position it works on, as the venue lists it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ActsOn {
+    /// The venue does not say, or the market has no positions.
+    #[default]
+    NotStated,
+    /// One-way mode: the market's only position, whichever side it is on.
+    Market {
+        /// It may only make that position smaller.
+        reduce_only: bool,
+    },
+    /// Hedge mode: this side's position, whatever the other side holds. An order on the position's
+    /// own side makes it larger, one on the other side only makes it smaller.
+    Leg(PositionSide),
 }
 
 /// The [`LiveOrder::reason`] of an order that ended because the broker replaced it with another
@@ -394,6 +522,19 @@ pub enum Liquidity {
     Taker,
 }
 
+/// Why a trade happened.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FillCause {
+    /// An order of the account's.
+    #[default]
+    Order,
+    /// The exchange closed the position, or part of it, for want of margin.
+    Liquidation,
+    /// The exchange closed a position in profit against an insolvent account's
+    /// (auto-deleveraging).
+    AutoDeleveraging,
+}
+
 /// One execution.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveFill {
@@ -408,6 +549,9 @@ pub struct LiveFill {
     pub fee: Decimal,
     pub liquidity: Option<Liquidity>,
     pub time_ms: i64,
+    /// Whether an order of the account's made it or the exchange did.
+    #[serde(default)]
+    pub cause: FillCause,
 }
 
 /// A holding. `available + held` is the total; held is committed to open orders.
@@ -489,6 +633,43 @@ impl Restrictions {
     }
 }
 
+/// A price rule stated in significant digits: a venue whose price step grows with the price. A
+/// whole number is always a valid price, however many digits it has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PriceFigures {
+    /// The most significant digits a price with decimals may have.
+    pub digits: u32,
+    /// The smallest step there is, whatever the price.
+    pub finest: Decimal,
+}
+
+impl PriceFigures {
+    /// The step between valid prices at `price`.
+    pub fn step_at(&self, price: Decimal) -> Decimal {
+        if price <= Decimal::ZERO {
+            return self.finest;
+        }
+        // The power of ten of the first digit: 0 for 1 to 9.99, -1 for 0.1 to 0.99.
+        let mut power: i64 = 0;
+        let mut head = price;
+        while head >= Decimal::TEN {
+            head /= Decimal::TEN;
+            power += 1;
+        }
+        while head < Decimal::ONE {
+            head *= Decimal::TEN;
+            power -= 1;
+        }
+        let decimals = i64::from(self.digits) - 1 - power;
+        match u32::try_from(decimals) {
+            Ok(decimals) if decimals > 0 => {
+                Decimal::new(1, decimals.min(Decimal::MAX_SCALE)).max(self.finest)
+            }
+            _ => Decimal::ONE.max(self.finest),
+        }
+    }
+}
+
 /// Everything needed to validate an order for one market, from the broker.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProductSpec {
@@ -496,7 +677,15 @@ pub struct ProductSpec {
     pub base: String,
     pub quote: String,
     pub display_name: String,
+    /// The step between valid prices. Where the step depends on the price (`price_figures`), the
+    /// step near the market's own price or, when the list of markets does not say that price, the
+    /// finest there is. It says how finely prices are written; what a price is checked against is
+    /// [`Self::price_step_at`].
     pub price_increment: Decimal,
+    /// The rule behind a step that depends on the price. `None` when every price is a multiple of
+    /// `price_increment`.
+    #[serde(default)]
+    pub price_figures: Option<PriceFigures>,
     pub base_increment: Decimal,
     pub quote_increment: Decimal,
     pub base_min: Decimal,
@@ -515,6 +704,12 @@ impl ProductSpec {
 
     pub fn is_stale(&self, now_ms: i64) -> bool {
         now_ms.saturating_sub(self.fetched_ms) > Self::STALE_AFTER_MS
+    }
+
+    /// The step between valid prices at `price`: what a price is checked against.
+    pub fn price_step_at(&self, price: Decimal) -> Decimal {
+        self.price_figures
+            .map_or(self.price_increment, |figures| figures.step_at(price))
     }
 }
 
@@ -540,6 +735,87 @@ mod tests {
         assert!(OrderStatus::Cancelled.is_terminal());
         assert!(!OrderStatus::CancelQueued.is_terminal());
         assert!(OrderStatus::CancelQueued.is_working());
+    }
+
+    /// Records of orders sent by an earlier version are still read after an update.
+    #[test]
+    fn a_draft_recorded_by_an_earlier_version_is_read() {
+        let old = r#"{"product":"BTC-USD","side":"Buy","kind":{"Limit":{"base_size":"1",
+            "price":"100","tif":"GoodTilCancelled","post_only":false}}}"#;
+        let draft: OrderDraft = serde_json::from_str(old).unwrap();
+        assert!(!draft.reduce_only);
+        assert_eq!(draft.approved, Approved::default());
+        let approved: Approved = serde_json::from_str(r#"{"worst_price":"5"}"#).unwrap();
+        assert_eq!(
+            (approved.worst_price, approved.effect),
+            (Some(d("5")), None)
+        );
+    }
+
+    #[test]
+    fn an_orders_side_and_whether_it_only_reduces_name_the_leg() {
+        for (side, reduce_only, leg) in [
+            (Side::Buy, false, PositionSide::Long),
+            (Side::Sell, true, PositionSide::Long),
+            (Side::Sell, false, PositionSide::Short),
+            (Side::Buy, true, PositionSide::Short),
+        ] {
+            let draft = OrderDraft {
+                product: ProductId::new("X"),
+                side,
+                kind: OrderKind::Market {
+                    size: OrderSize::Base(d("1")),
+                },
+                reduce_only,
+                approved: Approved::default(),
+            };
+            assert_eq!(draft.leg(), leg, "{side:?} {reduce_only}");
+        }
+    }
+
+    #[test]
+    fn a_protection_waits_on_the_right_side_of_the_price() {
+        use TriggerRole::{StopLoss, TakeProfit};
+        // Closing a long is a sell, closing a short a buy.
+        assert_eq!(StopLoss.direction(Side::Sell), StopDirection::Down);
+        assert_eq!(TakeProfit.direction(Side::Sell), StopDirection::Up);
+        assert_eq!(StopLoss.direction(Side::Buy), StopDirection::Up);
+        assert_eq!(TakeProfit.direction(Side::Buy), StopDirection::Down);
+    }
+
+    #[test]
+    fn a_price_step_in_significant_digits_grows_with_the_price() {
+        let figures = PriceFigures {
+            digits: 5,
+            finest: d("0.000001"),
+        };
+        for (price, step) in [
+            ("123456", "1"),
+            ("99999.5", "1"),
+            ("10000", "1"),
+            ("9999.9", "0.1"),
+            ("63.611", "0.001"),
+            ("10", "0.001"),
+            ("9.9999", "0.0001"),
+            ("1", "0.0001"),
+            ("0.070498", "0.000001"),
+            // Below here the smallest step decides.
+            ("0.001234", "0.000001"),
+            ("0.0000000001", "0.000001"),
+            ("0", "0.000001"),
+            ("-3", "0.000001"),
+        ] {
+            assert_eq!(figures.step_at(d(price)), d(step), "{price}");
+        }
+        // A market of whole prices only.
+        let whole = PriceFigures {
+            digits: 5,
+            finest: Decimal::ONE,
+        };
+        assert_eq!(whole.step_at(d("3.5")), Decimal::ONE);
+        // The extremes of the type end.
+        assert_eq!(figures.step_at(Decimal::MAX), Decimal::ONE);
+        assert_eq!(figures.step_at(Decimal::new(1, 28)), d("0.000001"));
     }
 
     #[test]
@@ -634,6 +910,7 @@ mod tests {
             created_ms: None,
             updated_ms: None,
             reason: None,
+            acts_on: Default::default(),
             stop_triggered: false,
         }
     }

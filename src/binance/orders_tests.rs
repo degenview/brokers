@@ -38,6 +38,8 @@ fn limit(side: Side, price: &str) -> OrderDraft {
             tif: TimeInForce::GoodTilCancelled,
             post_only: false,
         },
+        approved: Default::default(),
+        reduce_only: false,
     }
 }
 
@@ -231,6 +233,8 @@ fn a_stop_and_a_post_only_order_use_binances_own_types() {
             direction: StopDirection::Down,
             tif: TimeInForce::GoodTilCancelled,
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     connection.place(&stop, &ClientOrderId::new("s")).unwrap();
     let mut maker = limit(Side::Buy, "80000.00");
@@ -259,6 +263,8 @@ fn a_quote_sized_market_buy_sends_the_amount_to_spend() {
         kind: OrderKind::Market {
             size: OrderSize::Quote(d("25")),
         },
+        approved: Default::default(),
+        reduce_only: false,
     };
     connection.place(&spend, &ClientOrderId::new("q")).unwrap();
     let query = fake

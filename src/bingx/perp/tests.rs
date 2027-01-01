@@ -47,6 +47,8 @@ fn draft() -> OrderDraft {
         kind: OrderKind::Market {
             size: OrderSize::Base(d("0.01")),
         },
+        approved: Default::default(),
+        reduce_only: false,
     }
 }
 
@@ -320,6 +322,103 @@ fn the_runtime_holds_positions_and_reads_them_again_when_the_venue_says_so() {
     runtime.want_positions();
     let failed = wait(&runtime, "error", |s| s.last_error.is_some());
     assert_eq!(failed.positions, held.positions);
+}
+
+/// A venue that says to wait is left alone, whatever asks for the positions meanwhile: the news of a
+/// trade, the screen, or a full read of the account.
+#[test]
+fn positions_are_not_asked_for_while_the_venue_says_to_wait() {
+    let fake = FakePerp::start();
+    let clock = Arc::new(crate::testing::ManualClock::new(0));
+    let config = RuntimeConfig::new(
+        fake.env().with_clock(clock.clone()),
+        Arc::new(MemoryJournal::new()),
+        Arc::new(Quiet),
+        Arc::new(Quiet),
+    );
+    let runtime = BrokerRuntime::start(&BingxPerp, fake::credentials(), config.fast());
+    wait(&runtime, "live", |s| s.status == Status::Live);
+    fake.with_account(|a| a.block_positions = true);
+    let asked = || fake.requests_to("/user/positions");
+    let before = asked();
+    fake.announce();
+    wait(&runtime, "the refusal", |s| s.last_error.is_some());
+    for _ in 0..12 {
+        fake.announce();
+        runtime.want_positions();
+        runtime.refresh();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(asked(), before + 1, "asked again during the block");
+
+    // Once it is over they are read, and what happened meanwhile is seen.
+    fake.with_account(|a| {
+        a.block_positions = false;
+        a.positions = vec![fake::position("BTC-USDT", "LONG", "0.01", 72_000.0)];
+    });
+    clock.advance(60 * 60 * 1000);
+    wait(&runtime, "position", |s| s.positions.len() == 1);
+}
+
+/// What a listed order says of the position it is for. `reduceOnly` is in BingX's examples of an order
+/// and not in its list of an order's fields: one-way, without it, nothing is known.
+#[test]
+fn an_order_names_the_position_it_is_for() {
+    use crate::model::position::Closes;
+    use crate::model::types::ActsOn;
+    let order = |side: &str, leg: &str, reduce_only: Option<bool>| {
+        let mut row = fake::order(1, "STOP_MARKET", "NEW", "80000", 1);
+        row["side"] = json!(side);
+        row["positionSide"] = json!(leg);
+        if let Some(reduce_only) = reduce_only {
+            row["reduceOnly"] = json!(reduce_only);
+        }
+        let row = serde_json::from_value(row).expect("an order");
+        super::mapping::order_from(&row).expect("an order")
+    };
+    let fake = FakePerp::start();
+    fake.with_account(|a| {
+        a.positions = vec![fake::position("BTC-USDT", "LONG", "0.01", 72_000.0)];
+    });
+    let long = connect(&fake).positions().expect("positions").remove(0);
+    for (side, leg, reduce_only, acts_on, closes) in [
+        (
+            "SELL",
+            "LONG",
+            Some(false),
+            ActsOn::Leg(PositionSide::Long),
+            Closes::Yes,
+        ),
+        // Opens a short beside the long, and protects nothing.
+        (
+            "SELL",
+            "SHORT",
+            Some(false),
+            ActsOn::Leg(PositionSide::Short),
+            Closes::No,
+        ),
+        (
+            "SELL",
+            "BOTH",
+            Some(true),
+            ActsOn::Market { reduce_only: true },
+            Closes::Yes,
+        ),
+        (
+            "SELL",
+            "BOTH",
+            Some(false),
+            ActsOn::Market { reduce_only: false },
+            Closes::No,
+        ),
+        ("SELL", "BOTH", None, ActsOn::NotStated, Closes::NotKnown),
+        ("SELL", "", Some(true), ActsOn::NotStated, Closes::NotKnown),
+        ("BUY", "BOTH", None, ActsOn::NotStated, Closes::No),
+    ] {
+        let order = order(side, leg, reduce_only);
+        assert_eq!(order.acts_on, acts_on, "{side} {leg} {reduce_only:?}");
+        assert_eq!(order.closes(&long), closes, "{side} {leg} {reduce_only:?}");
+    }
 }
 
 #[test]

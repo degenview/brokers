@@ -73,11 +73,12 @@ pub enum EditIssue {
 pub fn edit_issues(order: &LiveOrder, change: &OrderChange, spec: &ProductSpec) -> Vec<EditIssue> {
     let mut issues = Vec::new();
     if let Some(price) = change.price.or(change.stop_price)
-        && !is_multiple(price, spec.price_increment)
+        && !is_multiple(price, spec.price_step_at(price))
     {
+        let increment = spec.price_step_at(price);
         issues.push(EditIssue::PriceOffIncrement {
-            increment: spec.price_increment,
-            nearest_below: floor_to_increment(price, spec.price_increment),
+            increment,
+            nearest_below: floor_to_increment(price, increment),
         });
     }
     if let Some(size) = change.size {
@@ -125,6 +126,7 @@ pub(crate) mod tests {
             created_ms: Some(0),
             updated_ms: None,
             reason: None,
+            acts_on: Default::default(),
             stop_triggered: false,
         }
     }
@@ -136,6 +138,7 @@ pub(crate) mod tests {
             quote: "USD".to_owned(),
             display_name: "BTC-USD".to_owned(),
             price_increment: d("0.01"),
+            price_figures: None,
             base_increment: d("0.001"),
             quote_increment: d("0.01"),
             base_min: d("0.01"),

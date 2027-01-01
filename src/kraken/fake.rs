@@ -556,10 +556,17 @@ fn route(state: &mut State, request: &RecordedRequest, outbox: &Outbox) -> Reply
         }
         ("POST", "/0/private/ClosedOrders") => {
             let wanted = fields.get("cl_ord_id");
+            // Asked by when the orders were opened, those of before the start are left out.
+            let by_opening = fields.get("closetime").is_some_and(|v| v == "open");
+            let start: Option<i64> = fields.get("start").and_then(|v| v.parse().ok());
+            let is_early = |order: &FakeOrder| {
+                by_opening && start.is_some_and(|start| order.opened_ms < start * 1000)
+            };
             let closed: serde_json::Map<String, Value> = state
                 .orders
                 .iter()
                 .filter(|o| !order_open(o) && wanted.is_none_or(|w| w == &o.cl_ord_id))
+                .filter(|o| !is_early(o))
                 .map(|o| (o.txid.clone(), order_json(o, state, false)))
                 .collect();
             answer(&json!({"closed": closed, "count": closed.len()}))
@@ -1076,6 +1083,8 @@ impl crate::testing::conformance::Exchange for KrakenExchange {
                 tif: TimeInForce::GoodTilCancelled,
                 post_only: false,
             },
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 

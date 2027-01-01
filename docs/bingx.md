@@ -310,6 +310,9 @@ To check with a key, in this order:
 * the signs of `positionAmt` in one-way mode, and `liquidationPrice` for a cross position;
 * the fields of a fill (`tradeId`, `qty` or `volume`, the form of `filledTime`);
 * stop and take-profit orders carry `stopPrice`;
+* a listed order carries `positionSide` (`LONG`, `SHORT`, or `BOTH` in one-way mode), as the reference
+  says, and `reduceOnly` in one-way mode, which only its examples show: without it, whether an order
+  closes a position is not known;
 * the demo account settles in `VST` in the balance and positions, and its fills are listed when no
   currency is named;
 * `fillHistory` rows carry `side` and `qty`, as the reference's example does: a row without them

@@ -29,12 +29,27 @@ pub struct Capabilities {
     /// An edit is performed as one atomic replace (the order gets a new id but cannot be lost).
     pub atomic_replace: bool,
     pub brackets: bool,
+    /// What may be asked where the market is traded on margin; `None` where assets change hands.
+    /// Such an order is held against margin and not against a balance, and a sell needs nothing to
+    /// sell.
+    #[serde(default)]
+    pub margin: Option<MarginCaps>,
+}
+
+/// What an exchange lets be asked about positions in one market.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MarginCaps {
+    /// An order may say that it only makes a position smaller.
+    pub reduce_only: bool,
+    /// The market's leverage and margin mode can be changed.
+    pub leverage: bool,
 }
 
 impl Capabilities {
     /// Nothing is possible; `reason` is shown to the user.
     pub fn blocked(reason: impl Into<String>) -> Self {
         Self {
+            margin: None,
             tradable: Tradability::No(reason.into()),
             order_types: Vec::new(),
             tif: Vec::new(),
@@ -61,6 +76,11 @@ impl Capabilities {
 
     pub fn allows(&self, order_type: OrderType) -> bool {
         self.is_tradable() && self.order_types.contains(&order_type)
+    }
+
+    /// Whether an order here may be limited to making a position smaller.
+    pub fn allows_reduce_only(&self) -> bool {
+        self.is_tradable() && self.margin.is_some_and(|margin| margin.reduce_only)
     }
 
     pub fn allows_tif(&self, tif: TifKind) -> bool {

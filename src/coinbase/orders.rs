@@ -25,8 +25,17 @@ use crate::time::format_rfc3339_ms;
 
 /// The documented maximum orders in one cancel request.
 const CANCEL_BATCH: usize = 100;
-/// Pages read while looking for one order by client id.
+/// Pages read while looking for one order by client id among those since it was sent.
 const LOOKUP_PAGES: usize = 8;
+/// How much earlier an order is looked for when it is not found: the time it was sent is by this
+/// computer's clock, which may have been wrong then. Measuring Coinbase's clock would not tell: the
+/// clock can have been set right since.
+const MUCH_EARLIER_MS: i64 = 24 * 60 * 60 * 1000;
+/// Pages read of that earlier time: a million orders in a day. Only an answer that never ends is
+/// longer.
+const EARLIER_PAGES: usize = 4_000;
+/// How far the earlier search reaches into the later one, so that nothing lies between them.
+const OVERLAP_MS: i64 = 1_000;
 const MAX_PAGE: u32 = 250;
 const MAX_OPEN_PAGES: usize = 40;
 
@@ -63,6 +72,8 @@ impl CoinbaseConnection {
                 .iter()
                 .map(|code| failure_text(code))
                 .collect(),
+            worst_price: None,
+            position: None,
         })
     }
 
@@ -445,13 +456,34 @@ impl CoinbaseConnection {
         client_id: &ClientOrderId,
         since_ms: i64,
     ) -> Result<Option<LiveOrder>> {
-        let filter = HistoryFilter {
+        let recent = HistoryFilter {
             start_ms: Some(since_ms),
             ..HistoryFilter::default()
         };
+        if let Some(order) = self.find_in(client_id, &recent, LOOKUP_PAGES)? {
+            return Ok(Some(order));
+        }
+        // It ends where the first one started, so no new order is ever added to it and it can be
+        // read to its end, however many pages that takes: to stop before would leave the order
+        // unconfirmed for good, and "not found" would not be true.
+        let earlier = HistoryFilter {
+            start_ms: Some(since_ms.saturating_sub(MUCH_EARLIER_MS)),
+            end_ms: Some(since_ms.saturating_add(OVERLAP_MS)),
+            ..HistoryFilter::default()
+        };
+        self.find_in(client_id, &earlier, EARLIER_PAGES)
+    }
+
+    /// Looks for an order by its client id in the pages of a list.
+    fn find_in(
+        &self,
+        client_id: &ClientOrderId,
+        filter: &HistoryFilter,
+        pages: usize,
+    ) -> Result<Option<LiveOrder>> {
         let mut cursor: Option<String> = None;
-        for _ in 0..LOOKUP_PAGES {
-            let page = self.orders_page(&[], &filter, cursor.as_deref(), MAX_PAGE)?;
+        for _ in 0..pages {
+            let page = self.orders_page(&[], filter, cursor.as_deref(), MAX_PAGE)?;
             if let Some(found) = page
                 .items
                 .into_iter()

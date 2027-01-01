@@ -97,6 +97,8 @@ pub fn query_string(pairs: &[(&str, &str)]) -> String {
 enum Payload<'a> {
     None,
     Json(&'a Value),
+    /// JSON text that is sent exactly as it is, its fields in the order they were written.
+    JsonText(&'a str),
     /// Percent-encoded `a=1&b=2`, to be signed and sent as `application/x-www-form-urlencoded`.
     Form(&'a str),
 }
@@ -433,6 +435,13 @@ impl HttpClient {
         self.once("POST", path, &[], Payload::Json(body), true)
     }
 
+    /// Like [`HttpClient::post`], for a body already written as JSON text: it is sent byte for byte.
+    /// For a broker whose signature covers the fields in the order they are written, which a
+    /// [`Value`] does not keep.
+    pub fn post_text(&self, path: &str, body: &str) -> Result<Value> {
+        self.once("POST", path, &[], Payload::JsonText(body), true)
+    }
+
     /// A signed PATCH with a JSON body that **changes state**. Never retried; every failure to
     /// complete it is reported as [`HttpClient::post`] reports it.
     pub fn patch(&self, path: &str, body: &Value) -> Result<Value> {
@@ -521,6 +530,7 @@ impl HttpClient {
         // bytes are what is sent.
         let json_text = match payload {
             Payload::Json(body) => body.to_string(),
+            Payload::JsonText(text) => text.to_owned(),
             _ => String::new(),
         };
         let parts = RequestParts {
@@ -593,7 +603,7 @@ impl HttpClient {
                     (_, Some(form)) => request
                         .header("Content-Type", "application/x-www-form-urlencoded")
                         .send(form.as_bytes()),
-                    (Payload::Json(_), None) => request
+                    (Payload::Json(_) | Payload::JsonText(_), None) => request
                         .header("Content-Type", "application/json")
                         .send(json_text.as_bytes()),
                     _ => request.send_empty(),
@@ -1264,6 +1274,27 @@ mod tests {
             .post_read("/orders/preview", &serde_json::json!({}))
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
+    }
+
+    /// A signature over the fields in their order is only good for these very bytes.
+    #[test]
+    fn a_post_of_json_text_sends_the_text_as_it_is_and_is_a_write() {
+        let server = MockServer::start(|request| {
+            if request.body.contains("lost") {
+                Reply::Drop
+            } else {
+                Reply::json(200, "{}")
+            }
+        });
+        let client = client(&server);
+        let text = r#"{"z":1,"a":{"y":"1.50","b":null}}"#;
+        client.post_text("/act", text).unwrap();
+        let sent = &server.requests()[0];
+        assert_eq!(sent.body, text);
+        assert_eq!(sent.header("content-type"), Some("application/json"));
+        let error = client.post_text("/act", r#"{"lost":1}"#).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::OutcomeUnknown);
+        assert_eq!(server.request_count(), 2, "sent once");
     }
 
     #[test]

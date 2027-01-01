@@ -18,6 +18,7 @@ use super::{FIELD_NAME, FIELD_PRIVATE_KEY};
 use crate::secret::Credentials;
 use crate::testing::loopback::LoopbackServer;
 use crate::testing::mock::{MockServer, RecordedRequest, Reply};
+use crate::time::parse_rfc3339_ms;
 
 pub const KEY_NAME: &str = "organizations/org-1/apiKeys/key-1";
 
@@ -73,6 +74,10 @@ pub struct FakeOrder {
 pub struct State {
     pub orders: Vec<FakeOrder>,
     next_id: u32,
+    /// List orders as Coinbase does: from `start_date` to before `end_date`, the newest first, in
+    /// pages of `limit`. The orders made here all carry one fixed time, so it is off unless a test
+    /// gives them their own.
+    pub honours_times: bool,
     /// Create the order, then drop the connection without replying.
     pub drop_reply_after_create: bool,
     /// Create the order, then answer success with a body that is cut off.
@@ -432,15 +437,40 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
                     r#"{"error":"INVALID_ARGUMENT","message":"Cannot pass multiple statuses when requesting active orders (OPEN, PENDING, QUEUED, EDIT_QUEUED, or CANCEL_QUEUED)","error_details":""}"#,
                 );
             }
-            let orders: Vec<Value> = state
+            let first = |name| query_values(request, name).first().copied();
+            let time = |name| {
+                first(name)
+                    .filter(|_| state.honours_times)
+                    .and_then(|text| parse_rfc3339_ms(&text.replace("%3A", ":")))
+            };
+            let (start, end) = (time("start_date"), time("end_date"));
+            let is_asked_for = |order: &FakeOrder| {
+                let made = parse_rfc3339_ms(&order.created_time).unwrap_or_default();
+                start.is_none_or(|start| made >= start) && end.is_none_or(|end| made < end)
+            };
+            let mut orders: Vec<Value> = state
                 .orders
                 .iter()
                 .filter(|o| wanted.is_empty() || wanted.contains(&o.status.as_str()))
+                .filter(|o| is_asked_for(o))
                 .map(order_json)
                 .collect();
+            let mut next = None;
+            if state.honours_times {
+                let number = |name| first(name).and_then(|text| text.parse::<usize>().ok());
+                let (from, limit) = (
+                    number("cursor").unwrap_or(0),
+                    number("limit").unwrap_or(250),
+                );
+                orders.sort_by_key(|order| std::cmp::Reverse(order["created_time"].to_string()));
+                next = (from + limit < orders.len()).then(|| (from + limit).to_string());
+                orders = orders.into_iter().skip(from).take(limit).collect();
+            }
             Reply::json(
                 200,
-                json!({"orders": orders, "has_next": false, "cursor": ""}).to_string(),
+                json!({"orders": orders, "has_next": next.is_some(),
+                    "cursor": next.unwrap_or_default()})
+                .to_string(),
             )
         }
         ("GET", "/orders/historical/fills") => {
@@ -719,6 +749,8 @@ impl crate::testing::conformance::Exchange for CoinbaseExchange {
                 tif: TimeInForce::GoodTilCancelled,
                 post_only: false,
             },
+            approved: Default::default(),
+            reduce_only: false,
         }
     }
 
