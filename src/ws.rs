@@ -3,21 +3,112 @@
 //! pacing. Modelled on the DegenView application's market-feed helper so both behave alike; it
 //! has no dependency on the application.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use tungstenite::{HandshakeError, Message, WebSocket, stream::MaybeTlsStream};
 
 use crate::net::{Network, Route, dial_failure};
 
-pub type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub type Socket = WebSocket<MaybeTlsStream<TimedStream>>;
+
+/// A TCP connection whose reads and writes give up after a time-out, with
+/// [`io::ErrorKind::WouldBlock`]: the kind after which `tungstenite` and `rustls` carry on where
+/// they were.
+///
+/// The time-out is not the socket's own (`SO_RCVTIMEO`), after which Windows calls a connection
+/// indeterminate and wants it closed ([Microsoft]). Seen on Windows 10: when bytes arrive just as
+/// a receive runs out of time, they can be taken off the connection although the receive fails
+/// (with `WSA_IO_PENDING`, error 997), and its outcome is written to the caller's stack after the
+/// call has returned. That leaves a hole in the stream and a corrupted stack. So the socket never
+/// blocks, and the waiting is done by polling it.
+///
+/// [Microsoft]: https://learn.microsoft.com/windows/win32/winsock/sol-socket-socket-options
+#[derive(Debug)]
+pub struct TimedStream {
+    stream: TcpStream,
+    timeout: Duration,
+}
+
+impl TimedStream {
+    fn new(stream: TcpStream, timeout: Duration) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self { stream, timeout })
+    }
+
+    /// Refuses zero, as a socket does: a caller that reads in a loop would never rest.
+    fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a time-out of zero",
+            ));
+        }
+        self.timeout = timeout;
+        Ok(())
+    }
+
+    /// The outcome of `attempt`, made again whenever the socket reports `readiness` until it no
+    /// longer would block or the time is up.
+    fn when_ready<T>(
+        &self,
+        readiness: PollFlags,
+        mut attempt: impl FnMut(&TcpStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let started = Instant::now();
+        let mut reported_ready = false;
+        loop {
+            match attempt(&self.stream) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                outcome => return outcome,
+            }
+            let left = self.timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if reported_ready {
+                // Reported for something `attempt` cannot use, such as urgent data or the far end
+                // having stopped sending while we wait to write. It is reported again at once.
+                std::thread::sleep(left.min(FALSE_ALARM_PAUSE));
+            }
+            let wait = Timespec::try_from(left.min(LONGEST_POLL)).map_err(io::Error::other)?;
+            reported_ready = match poll(&mut [PollFd::new(&self.stream, readiness)], Some(&wait)) {
+                Ok(ready) => ready > 0,
+                Err(Errno::INTR) => false,
+                Err(error) => return Err(error.into()),
+            };
+        }
+    }
+}
+
+impl Read for TimedStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.when_ready(PollFlags::IN, |mut stream| stream.read(buffer))
+    }
+}
+
+impl Write for TimedStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.when_ready(PollFlags::OUT, |mut stream| stream.write(buffer))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// How often an open socket asks the network whether its route changed.
 const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// The most one poll waits; systems refuse very long ones. A longer time-out polls again.
+const LONGEST_POLL: Duration = Duration::from_secs(3600);
+/// The rest after a poll that reported a socket ready which was not.
+const FALSE_ALARM_PAUSE: Duration = Duration::from_millis(1);
 
 /// Splits `ws(s)://host[:port]/path` into the pieces `connect` needs.
 pub fn host_and_port(url: &str) -> Option<(String, u16)> {
@@ -53,19 +144,23 @@ pub fn connect(
     let stream = network
         .dial(&host, port, CONNECT_TIMEOUT)
         .map_err(|error| dial_failure(&route, &error))?;
-    stream
-        .set_read_timeout(Some(CONNECT_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(CONNECT_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-    let (mut socket, _) =
-        tungstenite::client_tls(url, stream).map_err(|error| error.to_string())?;
-    set_timeouts(&mut socket, read_timeout).map_err(|error| error.to_string())?;
+    let stream = TimedStream::new(stream, CONNECT_TIMEOUT).map_err(|error| error.to_string())?;
+    let mut socket = handshake(url, stream)?;
+    set_timeout(&mut socket, read_timeout).map_err(|error| error.to_string())?;
     Ok((socket, route))
 }
 
-fn set_timeouts(socket: &mut Socket, timeout: Duration) -> io::Result<()> {
+fn handshake(url: &str, stream: TimedStream) -> Result<Socket, String> {
+    match tungstenite::client_tls(url, stream) {
+        Ok((socket, _)) => Ok(socket),
+        Err(HandshakeError::Interrupted(_)) => {
+            Err("the server did not answer the handshake".to_owned())
+        }
+        Err(HandshakeError::Failure(error)) => Err(error.to_string()),
+    }
+}
+
+fn set_timeout(socket: &mut Socket, timeout: Duration) -> io::Result<()> {
     let stream = match socket.get_mut() {
         MaybeTlsStream::Plain(stream) => stream,
         MaybeTlsStream::Rustls(stream) => &mut stream.sock,
@@ -76,8 +171,7 @@ fn set_timeouts(socket: &mut Socket, timeout: Duration) -> io::Result<()> {
             ));
         }
     };
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))
+    stream.set_timeout(timeout)
 }
 
 /// Tracks whether a socket is alive: pings after a quiet spell, fails when nothing (not even a
@@ -434,5 +528,163 @@ mod tests {
             matches!(&error, tungstenite::Error::Io(io) if io.kind() == io::ErrorKind::ConnectionAborted),
             "{error:?}"
         );
+    }
+
+    /// Both ends of a connection on loopback, `timeout` on the first.
+    fn timed_pair(timeout: Duration) -> (TimedStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let far = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        far.set_nodelay(true).unwrap();
+        let near = TimedStream::new(listener.accept().unwrap().0, timeout).unwrap();
+        (near, far)
+    }
+
+    #[test]
+    fn a_read_that_runs_out_of_time_leaves_the_stream_whole() {
+        let (mut near, mut far) = timed_pair(Duration::from_millis(50));
+        let mut buffer = [0_u8; 16];
+        let started = Instant::now();
+        let error = near.read(&mut buffer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+
+        near.timeout = Duration::from_secs(5);
+        far.write_all(b"fill").unwrap();
+        assert_eq!(near.read(&mut buffer).unwrap(), 4);
+        assert_eq!(&buffer[..4], b"fill");
+        drop(far);
+        assert_eq!(near.read(&mut buffer).unwrap(), 0, "the end of the stream");
+    }
+
+    #[test]
+    fn a_read_returns_as_soon_as_something_arrives() {
+        let (mut near, mut far) = timed_pair(Duration::from_secs(30));
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            far.write_all(b"fill").unwrap();
+            far
+        });
+        let started = Instant::now();
+        assert_eq!(near.read(&mut [0; 16]).unwrap(), 4);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn a_write_nobody_reads_runs_out_of_time() {
+        let (mut near, _far) = timed_pair(Duration::from_millis(50));
+        let block = vec![0_u8; 1 << 20];
+        let error = (0..1000)
+            .find_map(|_| near.write(&block).err())
+            .expect("the buffers between the two fill up");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_time_out_may_be_very_long_but_not_zero() {
+        let (mut near, mut far) = timed_pair(Duration::from_secs(5));
+        let error = near.set_timeout(Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        near.set_timeout(Duration::MAX).unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            far.write_all(b"fill").unwrap();
+            far
+        });
+        assert_eq!(near.read(&mut [0; 16]).unwrap(), 4);
+        drop(sender.join().unwrap());
+    }
+
+    /// The far end has stopped sending, which some systems report to a poll for writing over and
+    /// over although nothing can be written.
+    #[test]
+    fn waiting_for_a_socket_wrongly_reported_ready_does_not_spin() {
+        let (near, far) = timed_pair(Duration::from_millis(200));
+        far.shutdown(std::net::Shutdown::Write).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let error = near
+            .when_ready(PollFlags::OUT, |_| -> io::Result<()> {
+                attempts.set(attempts.get() + 1);
+                Err(io::ErrorKind::WouldBlock.into())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(attempts.get() <= 210, "{} attempts", attempts.get());
+    }
+
+    #[test]
+    fn a_server_that_never_answers_the_handshake_is_said_to() {
+        let (near, _far) = timed_pair(Duration::from_millis(50));
+        let error = handshake("ws://127.0.0.1:9", near).err().unwrap();
+        assert_eq!(error, "the server did not answer the handshake");
+    }
+
+    /// The socket's own time-out is what must not be relied on (see [`TimedStream`]).
+    #[test]
+    fn a_connected_socket_never_waits_in_a_receive() {
+        let (url, _release) = quiet_server();
+        let network = ScriptedNetwork::new(Route::Direct);
+        let (socket, _) = connect(&url, Duration::from_secs(30), &network).unwrap();
+        let MaybeTlsStream::Plain(stream) = socket.get_ref() else {
+            panic!("a plain connection");
+        };
+        let started = Instant::now();
+        let error = (&stream.stream).read(&mut [0; 16]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Many connections whose far end sends on the clock tick on which the near end's read runs
+    /// out of time. With the socket's own time-out, Windows loses some of what is sent and crashes
+    /// the process.
+    #[test]
+    #[ignore = "a race: twelve seconds with four hundred threads"]
+    fn nothing_is_lost_when_data_arrives_as_a_read_runs_out_of_time() {
+        const WAIT: Duration = Duration::from_millis(5);
+        let until = Instant::now() + Duration::from_secs(12);
+        let readers: Vec<_> = (0..200_u32)
+            .map(|seed| {
+                let (mut near, mut far) = timed_pair(WAIT);
+                std::thread::spawn(move || {
+                    let sender = std::thread::spawn(move || {
+                        // The same kind of wait as the reader's, so both wake together.
+                        let (mut clock, _quiet) = timed_pair(WAIT);
+                        let mut next = 0_u64;
+                        while Instant::now() < until {
+                            let _ = clock.read(&mut [0]);
+                            for _ in 0..(next as u32 ^ seed).wrapping_mul(0x9E37_79B9) % 400 {
+                                std::hint::spin_loop();
+                            }
+                            far.write_all(&next.to_le_bytes()).unwrap();
+                            next += 1;
+                        }
+                        next
+                    });
+                    let mut received = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    loop {
+                        match near.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(length) => received.extend_from_slice(&buffer[..length]),
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(error) => panic!("{error}"),
+                        }
+                    }
+                    let sent = sender.join().unwrap();
+                    let expected: Vec<u8> = (0..sent).flat_map(u64::to_le_bytes).collect();
+                    assert!(
+                        received == expected,
+                        "{sent} messages sent, not all received"
+                    );
+                })
+            })
+            .collect();
+        let lost = readers
+            .into_iter()
+            .map(std::thread::JoinHandle::join)
+            .filter(Result::is_err)
+            .count();
+        assert_eq!(lost, 0, "connections that lost data or failed");
     }
 }
