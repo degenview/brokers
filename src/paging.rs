@@ -1,10 +1,10 @@
-//! Paging through lists that Bitvavo keeps per market, newest first, without dropping a row or
+//! Paging through lists that an exchange keeps per market, newest first, without dropping a row or
 //! repeating one.
 //!
-//! Bitvavo lists orders and trades one market at a time, each list newest first, cut at a limit,
-//! and filtered by `start` and `end` times. A list of the whole account therefore reads several
-//! markets and merges them, and "the next page" must continue every one of them from the same
-//! place. Two things go wrong with a cursor that is only a time:
+//! Some exchanges list orders and trades one market at a time, each list newest first, cut at a
+//! limit, and filtered by a start and an end time. A list of the whole account therefore reads
+//! several markets and merges them, and "the next page" must continue every one of them from the
+//! same place. Two things go wrong with a cursor that is only a time:
 //!
 //! * Markets that filled their page stop at different times. A cursor taken from the oldest
 //!   of them skips what a busier market has between its own stop and that time.
@@ -36,7 +36,7 @@ use crate::error::Result;
 
 /// One row of a list, whatever it is.
 #[derive(Clone, Debug)]
-pub(super) struct Listed<T> {
+pub(crate) struct Listed<T> {
     pub ts: i64,
     /// Unique across markets (`MARKET:id`).
     pub key: String,
@@ -45,7 +45,7 @@ pub(super) struct Listed<T> {
 
 /// What one market's list answered.
 #[derive(Debug)]
-pub(super) struct MarketRead<T> {
+pub(crate) struct MarketRead<T> {
     /// The rows that can be shown (readable, and wanted).
     pub rows: Vec<Listed<T>>,
     /// Below this time there may be more rows in this market; `None` when there is nothing older.
@@ -55,7 +55,7 @@ pub(super) struct MarketRead<T> {
 /// Where the next page starts: the rows shown at exactly `ts` are not shown again, and nothing
 /// newer is.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Frontier {
+pub(crate) struct Frontier {
     pub ts: i64,
     pub seen: BTreeSet<String>,
 }
@@ -97,7 +97,7 @@ impl Frontier {
 }
 
 /// One page of the merged lists, and where the next starts (`None` when nothing is left).
-pub(super) fn merge<T>(
+pub(crate) fn merge<T>(
     reads: Vec<MarketRead<T>>,
     frontier: Option<&Frontier>,
     limit: usize,
@@ -136,7 +136,7 @@ pub(super) fn merge<T>(
 
 /// Pages with `fetch` (which reads every market from a frontier at a page size) until the page
 /// moves on, never returning one that is only a repeat of the last.
-pub(super) fn page<T>(
+pub(crate) fn page<T>(
     frontier: Option<&Frontier>,
     limit: usize,
     max_limit: usize,
@@ -175,7 +175,7 @@ mod tests {
         }
     }
 
-    /// A market holding `rows`, read at `limit` from `frontier`, as Bitvavo answers: newest
+    /// A market holding `rows`, read at `limit` from `frontier`, as such an exchange answers: newest
     /// first, at or before `end` (or before it, for a service that excludes it), cut at the limit.
     fn read(
         market: &str,

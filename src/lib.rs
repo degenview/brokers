@@ -22,6 +22,7 @@
 //!   USDT-M perpetual futures, read only (margin, positions, orders, fills), real and demo.
 //! * `bitget` (feature `bitget`): Bitget spot (Unified Trading Account), over its REST API and
 //!   private WebSocket.
+//! * `pionex` (feature `pionex`): Pionex spot, over its REST API and private WebSocket.
 //!
 //! Rules every adapter keeps: no credential is ever logged, formatted or returned in an error;
 //! an order is never rounded silently; nothing here can move funds off the exchange.
@@ -63,9 +64,13 @@ pub mod coinbase;
 pub mod kraken;
 #[cfg(feature = "okx")]
 pub mod okx;
+#[cfg(feature = "pionex")]
+pub mod pionex;
 #[cfg(feature = "robinhood")]
 pub mod robinhood;
 
+#[cfg(any(feature = "bitvavo", feature = "pionex"))]
+mod paging;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 #[cfg(any(feature = "coinbase", feature = "bitpanda", feature = "bingx"))]
@@ -113,6 +118,7 @@ mod guard_tests {
                             || name == "bybit"
                             || name == "bingx"
                             || name == "bitget"
+                            || name == "pionex"
                     })
                 {
                     continue;
@@ -155,6 +161,7 @@ mod guard_tests {
                 "bybit",
                 "bingx",
                 "bitget",
+                "pionex",
             ] {
                 assert!(
                     !lower.contains(name),

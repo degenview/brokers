@@ -257,7 +257,8 @@ impl Resolver for NetworkResolver {
 /// How a broker that sends no `Retry-After` says when a blocked allowance comes back: a header
 /// with a Unix time in milliseconds.
 struct ResetHint {
-    header: &'static str,
+    /// `None` for a broker that names no time at all: the fallback is the wait.
+    header: Option<&'static str>,
     /// The broker's own clock now, in milliseconds, as far as this computer knows it.
     now_ms: Box<dyn Fn() -> i64 + Send + Sync>,
     /// The wait when neither the header nor the body says, in milliseconds.
@@ -312,9 +313,23 @@ impl HttpClient {
         now_ms: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Self {
         self.reset_hint = Some(ResetHint {
-            header,
+            header: Some(header),
             now_ms: Box::new(now_ms),
             fallback_ms,
+            from_body: None,
+        });
+        self
+    }
+
+    /// For a broker that blocks for a fixed time and says so only in its documentation: a
+    /// rate-limited answer without a `Retry-After` carries a wait of `wait_ms`, so a read is not
+    /// repeated into the block.
+    #[must_use]
+    pub fn with_fixed_block(mut self, wait_ms: u64) -> Self {
+        self.reset_hint = Some(ResetHint {
+            header: None,
+            now_ms: Box::new(|| 0),
+            fallback_ms: wait_ms,
             from_body: None,
         });
         self
@@ -350,6 +365,12 @@ impl HttpClient {
     /// A signed GET returning the JSON body. Retried on transient failure.
     pub fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         self.read("GET", path, query, Payload::None)
+    }
+
+    /// One attempt of [`HttpClient::get`], for a caller that does something of its own before each
+    /// (spends a weight, reads the clock) and repeats it with [`HttpClient::repeated`].
+    pub fn get_once(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        self.once("GET", path, query, Payload::None, false)
     }
 
     /// A signed POST that **changes nothing** (a preview). Treated and retried like a read.
@@ -404,9 +425,15 @@ impl HttpClient {
         query: &[(&str, &str)],
         payload: Payload<'_>,
     ) -> Result<Value> {
+        self.repeated(|| self.once(method, path, query, payload, false))
+    }
+
+    /// Makes a read's `attempt` until it succeeds, fails for good or has failed often enough, with
+    /// a growing pause between two.
+    pub fn repeated(&self, mut attempt_read: impl FnMut() -> Result<Value>) -> Result<Value> {
         let mut last = None;
         for attempt in 0..READ_ATTEMPTS {
-            match self.once(method, path, query, payload, false) {
+            match attempt_read() {
                 Ok(value) => return Ok(value),
                 Err(error)
                     if error.is_transient()
@@ -449,6 +476,19 @@ impl HttpClient {
     /// complete it is reported as [`HttpClient::post`] reports it. A 204 is `Value::Null`.
     pub fn delete(&self, path: &str) -> Result<Value> {
         self.once("DELETE", path, &[], Payload::None, true)
+    }
+
+    /// A signed request that **changes state** (`POST`, `PUT`, `PATCH` or `DELETE`) with a JSON body
+    /// and parameters in the query string as well, for a broker that signs both. Never retried;
+    /// every failure to complete it is reported as [`HttpClient::post`] reports it.
+    pub fn write_json(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<Value> {
+        self.once(method, path, query, Payload::Json(body), true)
     }
 
     /// A signed POST with no body that **changes state** and whose success is its status alone:
@@ -577,7 +617,14 @@ impl HttpClient {
                 for (name, value) in &headers {
                     request = request.header(name, value);
                 }
-                request.call()
+                match payload {
+                    // Only a `DELETE` gets here with a body: every read passes its own in the query.
+                    Payload::Json(_) => request
+                        .header("Content-Type", "application/json")
+                        .force_send_body()
+                        .send(json_text.as_bytes()),
+                    _ => request.call(),
+                }
             }
             _ => {
                 let mut request = match method {
@@ -643,7 +690,7 @@ impl HttpClient {
         }
         response
             .headers()
-            .get(hint.header)
+            .get(hint.header?)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<i64>().ok())
     }
@@ -713,9 +760,8 @@ impl HttpClient {
         write: bool,
     ) -> BrokerError {
         let (message, code) = error_fields(body);
-        let note = message
-            .clone()
-            .unwrap_or_else(|| body.chars().take(DETAIL_LIMIT).collect());
+        // Scrubbed before it is cut: a credential across the cut would no longer be recognised.
+        let note = self.scrubber.scrub(message.as_deref().unwrap_or(body));
         let note: String = note.chars().take(DETAIL_LIMIT).collect();
         let detail = self.detail(method, path, status, &note);
         let error = match status {
@@ -1164,6 +1210,44 @@ mod tests {
             .post("/orders", &serde_json::json!({}))
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Rejected, "a 4xx is a clear refusal");
+    }
+
+    #[test]
+    fn a_json_write_carries_its_query_and_its_body_and_is_sent_once() {
+        for method in ["POST", "DELETE"] {
+            let server = MockServer::start(|_| Reply::json(502, "{}"));
+            let error = client(&server)
+                .write_json(
+                    method,
+                    "/x",
+                    &[("timestamp", "7")],
+                    &serde_json::json!({"id": 1}),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::OutcomeUnknown);
+            let sent = server.requests();
+            assert_eq!(sent.len(), 1, "a write is never repeated");
+            assert_eq!(sent[0].method, method);
+            assert_eq!(sent[0].query(), "timestamp=7");
+            assert_eq!(sent[0].body, r#"{"id":1}"#);
+            assert_eq!(sent[0].header("content-type"), Some("application/json"));
+        }
+    }
+
+    #[test]
+    fn a_fixed_block_is_waited_out_and_a_read_is_not_repeated_into_it() {
+        let server = MockServer::start(|_| Reply::json(429, "{}"));
+        let error = client(&server)
+            .with_fixed_block(60_000)
+            .get("/x", &[])
+            .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ErrorKind::RateLimited {
+                retry_after_ms: Some(60_000)
+            }
+        );
+        assert_eq!(server.request_count(), 1);
     }
 
     /// Signs a form by putting a counter first and a checksum of what it signed in a header, so a
